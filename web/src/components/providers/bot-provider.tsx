@@ -25,6 +25,7 @@ type BotContextProps = {
   chatCreate?: () => void;
   chatsReload?: () => void;
   chatRename?: (chat: Chat | ChatDetails) => void;
+  chatUpdateTitle?: (chat: Chat | ChatDetails, title: string) => Promise<void>;
 };
 
 const BotContext = createContext<BotContextProps>({
@@ -153,6 +154,20 @@ export const BotProvider = ({
     [chatsReload, locale],
   );
 
+const chatUpdateTitle = useCallback(
+  async (chat: Chat, title: string) => {
+    if (!chat.id || !chat.bot_id || !title.trim()) return;
+    await apiClient.defaultApi.botsBotIdChatsChatIdPut({
+      chatId: chat.id,
+      botId: chat.bot_id,
+      chatUpdate: {
+        title: title.trim(),
+      },
+    });
+    chatsReload();
+  },
+  [chatsReload],
+);
   const chatCreate = useCallback(async () => {
     if (!bot?.id) return;
     const res = await apiClient.defaultApi.botsBotIdChatsPost({
@@ -201,6 +216,7 @@ export const BotProvider = ({
         chatCreate,
         chatsReload,
         chatRename,
+        chatUpdateTitle,
       }}
     >
       {children}
