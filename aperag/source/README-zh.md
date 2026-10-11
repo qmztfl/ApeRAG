@@ -39,18 +39,18 @@
 **`RemoteDocument`**
 ```python
 class RemoteDocument(BaseModel):
-    name: str                           # 文档标识符
-    size: Optional[int] = None          # 大小（字节）
-    metadata: Dict[str, Any] = {}       # 附加元数据
+    name: str  # 文档标识符
+    size: Optional[int] = None  # 大小（字节）
+    metadata: Dict[str, Any] = {}  # 附加元数据
 ```
 
 **`LocalDocument`**
 ```python
 class LocalDocument(BaseModel):
-    name: str                           # 文档标识符
-    path: str                           # 本地文件系统路径
-    size: Optional[int] = None          # 大小（字节）
-    metadata: Dict[str, Any] = {}       # 附加元数据
+    name: str  # 文档标识符
+    path: str  # 本地文件系统路径
+    size: Optional[int] = None  # 大小（字节）
+    metadata: Dict[str, Any] = {}  # 附加元数据
 ```
 
 ---
@@ -142,11 +142,7 @@ from aperag.schema.view_models import CollectionConfig
 
 # 创建集合配置
 config = CollectionConfig(
-    source="s3",
-    access_key_id="your_key",
-    secret_access_key="your_secret",
-    bucket="your_bucket",
-    region="us-west-2"
+    source="s3", access_key_id="your_key", secret_access_key="your_secret", bucket="your_bucket", region="us-west-2"
 )
 
 # 获取相应的源实例
@@ -155,13 +151,13 @@ source = get_source(config)
 # 扫描文档
 for document in source.scan_documents():
     print(f"找到: {document.name}")
-    
+
     # 准备文档进行处理
     local_doc = source.prepare_document(document.name, document.metadata)
-    
+
     # 处理本地文档
     process_document(local_doc.path)
-    
+
     # 清理
     source.cleanup_document(local_doc.path)
 
@@ -182,7 +178,7 @@ config = CollectionConfig(
     secret_access_key="AWS_SECRET_KEY",
     bucket="my-documents",
     region="us-east-1",
-    dir="documents/"  # 可选前缀
+    dir="documents/",  # 可选前缀
 )
 
 # 飞书示例
@@ -194,11 +190,7 @@ config = CollectionConfig(
 
 # 电子邮件示例
 config = CollectionConfig(
-    source="email",
-    pop_server="mail.example.com",
-    port=993,
-    email_address="user@example.com",
-    email_password="password"
+    source="email", pop_server="mail.example.com", port=993, email_address="user@example.com", email_password="password"
 )
 ```
 
@@ -249,11 +241,12 @@ config = CollectionConfig(
 ```python
 from aperag.source.base import Source, RemoteDocument, LocalDocument
 
+
 class MyCustomSource(Source):
     def __init__(self, ctx: CollectionConfig):
         super().__init__(ctx)
         # 初始化您的源
-        
+
     def scan_documents(self) -> Iterator[RemoteDocument]:
         # 实现文档发现
         pass

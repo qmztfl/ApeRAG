@@ -42,11 +42,13 @@ from aperag.concurrent_control import get_or_create_lock, lock_context
 # 创建/获取锁（推荐方式）
 my_lock = get_or_create_lock("database_operations")
 
+
 # 简单使用
 async def critical_operation():
     async with my_lock:
         # 你的关键操作
         await process_data()
+
 
 # 带超时保护
 async def operation_with_timeout():
@@ -61,8 +63,8 @@ async def operation_with_timeout():
 
 ```python
 # 分布式锁 - 跨进程、容器协调
-distributed_lock = get_or_create_lock("global_migration", "redis", 
-                                      key="migration:v2.0")
+distributed_lock = get_or_create_lock("global_migration", "redis", key="migration:v2.0")
+
 
 async def database_migration():
     async with lock_context(distributed_lock, timeout=300):  # 5分钟超时
@@ -74,14 +76,15 @@ async def database_migration():
 ```python
 # 不同组件使用不同的锁，并行执行不冲突
 db_lock = get_or_create_lock("database_ops")
-cache_lock = get_or_create_lock("cache_ops") 
+cache_lock = get_or_create_lock("cache_ops")
 file_lock = get_or_create_lock("file_ops")
+
 
 async def update_user_data(user_id):
     # 操作可以并行，因为使用不同的锁
     async with db_lock:
         await update_user_in_database(user_id)
-    
+
     async with cache_lock:
         await invalidate_user_cache(user_id)
 ```
@@ -137,8 +140,7 @@ assert lock_a is lock_b  # True
 local_lock = get_or_create_lock("local_operations")
 
 # 分布式锁
-distributed_lock = get_or_create_lock("distributed_ops", "redis", 
-                                      key="app:critical_section")
+distributed_lock = get_or_create_lock("distributed_ops", "redis", key="app:critical_section")
 ```
 
 #### `lock_context(lock, timeout=None)`
@@ -175,16 +177,14 @@ async with lock_context(my_lock, timeout=60.0):
 
 ```python
 # Kubernetes/Docker 环境推荐使用 Redis 锁
-k8s_lock = get_or_create_lock("pod_coordination", "redis",
-                              key="namespace:app:resource")
+k8s_lock = get_or_create_lock("pod_coordination", "redis", key="namespace:app:resource")
 ```
 
 ### 微服务架构
 
 ```python
 # 服务间协调使用 Redis 锁
-service_lock = get_or_create_lock("payment_processing", "redis",
-                                  key="payment:daily_settlement")
+service_lock = get_or_create_lock("payment_processing", "redis", key="payment:daily_settlement")
 ```
 
 ## 使用模式
@@ -192,8 +192,8 @@ service_lock = get_or_create_lock("payment_processing", "redis",
 ### 数据库迁移
 
 ```python
-migration_lock = get_or_create_lock("database_migration", "redis",
-                                   key="migration:schema_v3")
+migration_lock = get_or_create_lock("database_migration", "redis", key="migration:schema_v3")
+
 
 async def safe_migration():
     try:
@@ -207,8 +207,8 @@ async def safe_migration():
 
 ```python
 # 防止定时任务重复执行
-job_lock = get_or_create_lock("daily_report_job", "redis",
-                              key="cron:daily_report")
+job_lock = get_or_create_lock("daily_report_job", "redis", key="cron:daily_report")
+
 
 async def daily_report_task():
     try:
@@ -236,6 +236,7 @@ class TenantResourceManager:
 
 ```python
 cache_lock = get_or_create_lock("cache_refresh", "threading")
+
 
 async def refresh_cache_safely():
     async with cache_lock:
@@ -267,17 +268,18 @@ async def robust_operation():
 import time
 from aperag.concurrent_control import get_or_create_lock, lock_context
 
+
 async def monitored_operation():
     lock = get_or_create_lock("monitored_resource")
-    
+
     start_time = time.time()
     try:
         async with lock_context(lock, timeout=60):
             await critical_operation()
-        
+
         duration = time.time() - start_time
         await record_metric("operation_duration", duration)
-        
+
     except TimeoutError:
         await record_metric("operation_timeout", 1)
 ```
@@ -348,13 +350,13 @@ get_or_create_lock("process")  # 不够具体
 
 ```python
 # 根据操作类型设置合理超时
-async with lock_context(quick_lock, timeout=5):    # 快速操作
+async with lock_context(quick_lock, timeout=5):  # 快速操作
     await update_cache()
 
-async with lock_context(medium_lock, timeout=60):   # 中等操作  
+async with lock_context(medium_lock, timeout=60):  # 中等操作
     await process_batch_data()
 
-async with lock_context(long_lock, timeout=300):    # 长时间操作
+async with lock_context(long_lock, timeout=300):  # 长时间操作
     await database_migration()
 ```
 
@@ -383,7 +385,7 @@ workspace_a_lock = get_or_create_lock("workspace_a:data_processing")
 workspace_b_lock = get_or_create_lock("workspace_b:data_processing")
 
 # 环境隔离
-prod_lock = get_or_create_lock("prod:critical_operation")  
+prod_lock = get_or_create_lock("prod:critical_operation")
 staging_lock = get_or_create_lock("staging:critical_operation")
 ```
 
@@ -444,10 +446,12 @@ lock = get_or_create_lock("task_coordination", "redis", key="celery:task")
 ```python
 # 检查配置
 from aperag.config import settings
+
 print(f"Redis URL: {settings.memory_redis_url}")
 
 # 检查连接
 from aperag.db.redis_manager import RedisConnectionManager
+
 client = await RedisConnectionManager.get_client()
 await client.ping()
 ```
@@ -464,7 +468,8 @@ async with lock_context(lock, timeout=120):  # 增加超时
 ```python
 # 启用详细日志
 import logging
-logging.getLogger('aperag.concurrent_control').setLevel(logging.DEBUG)
+
+logging.getLogger("aperag.concurrent_control").setLevel(logging.DEBUG)
 
 # 查看锁状态
 manager = get_default_lock_manager()

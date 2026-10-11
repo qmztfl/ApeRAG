@@ -42,11 +42,13 @@ from aperag.concurrent_control import get_or_create_lock, lock_context
 # Create/get lock (recommended approach)
 my_lock = get_or_create_lock("database_operations")
 
+
 # Simple usage
 async def critical_operation():
     async with my_lock:
         # Your critical operations
         await process_data()
+
 
 # With timeout protection
 async def operation_with_timeout():
@@ -61,8 +63,8 @@ async def operation_with_timeout():
 
 ```python
 # Distributed lock - cross-process/container coordination
-distributed_lock = get_or_create_lock("global_migration", "redis", 
-                                      key="migration:v2.0")
+distributed_lock = get_or_create_lock("global_migration", "redis", key="migration:v2.0")
+
 
 async def database_migration():
     async with lock_context(distributed_lock, timeout=300):  # 5 minutes timeout
@@ -74,14 +76,15 @@ async def database_migration():
 ```python
 # Different components use different locks, can run in parallel
 db_lock = get_or_create_lock("database_ops")
-cache_lock = get_or_create_lock("cache_ops") 
+cache_lock = get_or_create_lock("cache_ops")
 file_lock = get_or_create_lock("file_ops")
+
 
 async def update_user_data(user_id):
     # Operations can run in parallel since they use different locks
     async with db_lock:
         await update_user_in_database(user_id)
-    
+
     async with cache_lock:
         await invalidate_user_cache(user_id)
 ```
@@ -137,8 +140,7 @@ assert lock_a is lock_b  # True
 local_lock = get_or_create_lock("local_operations")
 
 # Distributed lock
-distributed_lock = get_or_create_lock("distributed_ops", "redis", 
-                                      key="app:critical_section")
+distributed_lock = get_or_create_lock("distributed_ops", "redis", key="app:critical_section")
 ```
 
 #### `lock_context(lock, timeout=None)`
@@ -175,16 +177,14 @@ Get global lock manager (advanced usage)
 
 ```python
 # Kubernetes/Docker environment recommends Redis locks
-k8s_lock = get_or_create_lock("pod_coordination", "redis",
-                              key="namespace:app:resource")
+k8s_lock = get_or_create_lock("pod_coordination", "redis", key="namespace:app:resource")
 ```
 
 ### Microservices Architecture
 
 ```python
 # Inter-service coordination uses Redis locks
-service_lock = get_or_create_lock("payment_processing", "redis",
-                                  key="payment:daily_settlement")
+service_lock = get_or_create_lock("payment_processing", "redis", key="payment:daily_settlement")
 ```
 
 ## Usage Patterns
@@ -192,8 +192,8 @@ service_lock = get_or_create_lock("payment_processing", "redis",
 ### Database Migration
 
 ```python
-migration_lock = get_or_create_lock("database_migration", "redis",
-                                   key="migration:schema_v3")
+migration_lock = get_or_create_lock("database_migration", "redis", key="migration:schema_v3")
+
 
 async def safe_migration():
     try:
@@ -207,8 +207,8 @@ async def safe_migration():
 
 ```python
 # Prevent duplicate execution of scheduled tasks
-job_lock = get_or_create_lock("daily_report_job", "redis",
-                              key="cron:daily_report")
+job_lock = get_or_create_lock("daily_report_job", "redis", key="cron:daily_report")
+
 
 async def daily_report_task():
     try:
@@ -236,6 +236,7 @@ class TenantResourceManager:
 
 ```python
 cache_lock = get_or_create_lock("cache_refresh", "threading")
+
 
 async def refresh_cache_safely():
     async with cache_lock:
@@ -267,17 +268,18 @@ async def robust_operation():
 import time
 from aperag.concurrent_control import get_or_create_lock, lock_context
 
+
 async def monitored_operation():
     lock = get_or_create_lock("monitored_resource")
-    
+
     start_time = time.time()
     try:
         async with lock_context(lock, timeout=60):
             await critical_operation()
-        
+
         duration = time.time() - start_time
         await record_metric("operation_duration", duration)
-        
+
     except TimeoutError:
         await record_metric("operation_timeout", 1)
 ```
@@ -348,13 +350,13 @@ get_or_create_lock("process")  # Not specific enough
 
 ```python
 # Set reasonable timeouts based on operation type
-async with lock_context(quick_lock, timeout=5):    # Quick operations
+async with lock_context(quick_lock, timeout=5):  # Quick operations
     await update_cache()
 
-async with lock_context(medium_lock, timeout=60):   # Medium operations  
+async with lock_context(medium_lock, timeout=60):  # Medium operations
     await process_batch_data()
 
-async with lock_context(long_lock, timeout=300):    # Long operations
+async with lock_context(long_lock, timeout=300):  # Long operations
     await database_migration()
 ```
 
@@ -383,7 +385,7 @@ workspace_a_lock = get_or_create_lock("workspace_a:data_processing")
 workspace_b_lock = get_or_create_lock("workspace_b:data_processing")
 
 # Environment isolation
-prod_lock = get_or_create_lock("prod:critical_operation")  
+prod_lock = get_or_create_lock("prod:critical_operation")
 staging_lock = get_or_create_lock("staging:critical_operation")
 ```
 
@@ -444,10 +446,12 @@ lock = get_or_create_lock("task_coordination", "redis", key="celery:task")
 ```python
 # Check configuration
 from aperag.config import settings
+
 print(f"Redis URL: {settings.memory_redis_url}")
 
 # Check connection
 from aperag.db.redis_manager import RedisConnectionManager
+
 client = await RedisConnectionManager.get_client()
 await client.ping()
 ```
@@ -464,7 +468,8 @@ async with lock_context(lock, timeout=120):  # Increase timeout
 ```python
 # Enable verbose logging
 import logging
-logging.getLogger('aperag.concurrent_control').setLevel(logging.DEBUG)
+
+logging.getLogger("aperag.concurrent_control").setLevel(logging.DEBUG)
 
 # View lock status
 manager = get_default_lock_manager()

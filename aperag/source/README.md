@@ -31,18 +31,18 @@ All data sources inherit from the `Source` base class and implement these key me
 **`RemoteDocument`**
 ```python
 class RemoteDocument(BaseModel):
-    name: str                           # Document identifier
-    size: Optional[int] = None          # Size in bytes
-    metadata: Dict[str, Any] = {}       # Additional metadata
+    name: str  # Document identifier
+    size: Optional[int] = None  # Size in bytes
+    metadata: Dict[str, Any] = {}  # Additional metadata
 ```
 
 **`LocalDocument`**
 ```python
 class LocalDocument(BaseModel):
-    name: str                           # Document identifier
-    path: str                           # Local file system path
-    size: Optional[int] = None          # Size in bytes
-    metadata: Dict[str, Any] = {}       # Additional metadata
+    name: str  # Document identifier
+    path: str  # Local file system path
+    size: Optional[int] = None  # Size in bytes
+    metadata: Dict[str, Any] = {}  # Additional metadata
 ```
 
 ## Supported Data Sources
@@ -128,11 +128,7 @@ from aperag.schema.view_models import CollectionConfig
 
 # Create a collection configuration
 config = CollectionConfig(
-    source="s3",
-    access_key_id="your_key",
-    secret_access_key="your_secret",
-    bucket="your_bucket",
-    region="us-west-2"
+    source="s3", access_key_id="your_key", secret_access_key="your_secret", bucket="your_bucket", region="us-west-2"
 )
 
 # Get the appropriate source instance
@@ -141,13 +137,13 @@ source = get_source(config)
 # Scan for documents
 for document in source.scan_documents():
     print(f"Found: {document.name}")
-    
+
     # Prepare document for processing
     local_doc = source.prepare_document(document.name, document.metadata)
-    
+
     # Process the local document
     process_document(local_doc.path)
-    
+
     # Clean up
     source.cleanup_document(local_doc.path)
 
@@ -166,7 +162,7 @@ config = CollectionConfig(
     secret_access_key="AWS_SECRET_KEY",
     bucket="my-documents",
     region="us-east-1",
-    dir="documents/"  # Optional prefix
+    dir="documents/",  # Optional prefix
 )
 
 # Feishu Example
@@ -178,11 +174,7 @@ config = CollectionConfig(
 
 # Email Example
 config = CollectionConfig(
-    source="email",
-    pop_server="mail.example.com",
-    port=993,
-    email_address="user@example.com",
-    email_password="password"
+    source="email", pop_server="mail.example.com", port=993, email_address="user@example.com", email_password="password"
 )
 ```
 
@@ -226,6 +218,7 @@ Example:
 
 ```python
 from aperag.source.base import Source, RemoteDocument, LocalDocument
+
 
 class MyCustomSource(Source):
     def __init__(self, ctx: CollectionConfig):

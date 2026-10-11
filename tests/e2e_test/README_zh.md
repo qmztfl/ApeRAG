@@ -228,19 +228,14 @@ def test_something(client, bot):
 ```python
 def test_something(api_helper, bot, chat):
     # 测试 OpenAI API 非流式
-    api_helper.test_openai_api_non_streaming(
-        bot_id=bot["id"], 
-        chat_id=chat["id"], 
-        message="Hello", 
-        test_name="My Test"
-    )
-    
+    api_helper.test_openai_api_non_streaming(bot_id=bot["id"], chat_id=chat["id"], message="Hello", test_name="My Test")
+
     # 测试 OpenAI API 流式
     api_helper.test_openai_api_streaming(...)
-    
+
     # 测试前端 API 非流式
     api_helper.test_frontend_api_non_streaming(...)
-    
+
     # 测试前端 API 流式
     api_helper.test_frontend_api_streaming(...)
 ```
@@ -253,19 +248,20 @@ def test_something(api_helper, bot, chat):
 import pytest
 from http import HTTPStatus
 
+
 def test_my_feature(client, collection):
     """Test description
-    
+
     Args:
         client: Authenticated HTTP client
         collection: Test collection fixture
     """
     # Arrange
     data = {"title": "Test"}
-    
+
     # Act
     resp = client.post("/api/v1/endpoint", json=data)
-    
+
     # Assert
     assert resp.status_code == HTTPStatus.OK
     result = resp.json()
@@ -275,20 +271,20 @@ def test_my_feature(client, collection):
 ### 测试参数化
 
 ```python
-@pytest.mark.parametrize("bot_type,message", [
-    ("knowledge", "What is ApeRAG?"),
-    ("basic", "Hello, how are you today?"),
-])
+@pytest.mark.parametrize(
+    "bot_type,message",
+    [
+        ("knowledge", "What is ApeRAG?"),
+        ("basic", "Hello, how are you today?"),
+    ],
+)
 def test_chat_message(api_helper, bot_type, message, request):
     """Test chat messages for different bot types"""
     bot = request.getfixturevalue(f"{bot_type}_bot")
     chat = request.getfixturevalue(f"{bot_type}_chat")
-    
+
     api_helper.test_openai_api_non_streaming(
-        bot_id=bot["id"],
-        chat_id=chat["id"],
-        message=message,
-        test_name=f"Chat {bot_type}"
+        bot_id=bot["id"], chat_id=chat["id"], message=message, test_name=f"Chat {bot_type}"
     )
 ```
 
@@ -297,10 +293,11 @@ def test_chat_message(api_helper, bot_type, message, request):
 ```python
 from tests.e2e_test.utils import assert_dict_subset
 
+
 def test_collection_update(client, collection):
     update_data = {"title": "Updated Title"}
     resp = client.put(f"/api/v1/collections/{collection['id']}", json=update_data)
-    
+
     result = resp.json()
     assert_dict_subset(update_data, result)
 ```

@@ -29,9 +29,9 @@ from aperag.schema.view_models import WebSearchRequest
 
 # 组合搜索：常规搜索 + LLM.txt发现（并行执行）
 request = WebSearchRequest(
-    query="API documentation",          # 常规搜索关键词
+    query="API documentation",  # 常规搜索关键词
     search_llms_txt="docs.anthropic.com",  # 🆕 独立的LLM.txt域名搜索
-    max_results=5
+    max_results=5,
 )
 
 response = await web_search_view(request)
@@ -97,10 +97,7 @@ from aperag.schema.view_models import WebSearchRequest
 search_service = SearchService()
 
 # 执行搜索
-request = WebSearchRequest(
-    query="ApeRAG RAG系统",
-    max_results=5
-)
+request = WebSearchRequest(query="ApeRAG RAG系统", max_results=5)
 
 response = await search_service.search(request)
 for result in response.results:
@@ -120,7 +117,7 @@ request = WebSearchRequest(query="machine learning")
 # 2. 站点特定搜索（自动添加site:限制）
 request = WebSearchRequest(
     query="documentation",
-    source="github.com"  # 🆕 简化：不再需要use_source_domain_only参数
+    source="github.com",  # 🆕 简化：不再需要use_source_domain_only参数
 )
 
 # 3. 站点浏览（无需具体查询词）
@@ -129,7 +126,7 @@ request = WebSearchRequest(source="stackoverflow.com")  # 🆕 支持空查询
 # 4. 并行搜索（常规 + LLM.txt）
 request = WebSearchRequest(
     query="API guide",
-    search_llms_txt="docs.example.com"  # 🆕 string类型，独立执行
+    search_llms_txt="docs.example.com",  # 🆕 string类型，独立执行
 )
 ```
 
@@ -152,19 +149,14 @@ request = WebSearchRequest(
 from aperag.websearch.search.search_service import SearchService
 
 # 创建JINA搜索服务
-search_service = SearchService(
-    provider_name="jina",
-    provider_config={
-        "api_key": "your_jina_api_key"
-    }
-)
+search_service = SearchService(provider_name="jina", provider_config={"api_key": "your_jina_api_key"})
 
 # 执行搜索
 request = WebSearchRequest(
     query="ApeRAG架构设计",
     max_results=5,
     search_engine="google",  # 或 "bing", "jina"
-    locale="zh-CN"
+    locale="zh-CN",
 )
 
 response = await search_service.search(request)
@@ -192,14 +184,14 @@ for result in response.results:
 ```python
 # 优化后的8个核心搜索模式（按优先级排序）
 LLM_TXT_PATTERNS = [
-    "/llms.txt",                    # 标准根路径
-    "/llms-full.txt",              # 完整版本
-    "/.well-known/llms.txt",       # RFC 5785标准路径
+    "/llms.txt",  # 标准根路径
+    "/llms-full.txt",  # 完整版本
+    "/.well-known/llms.txt",  # RFC 5785标准路径
     "/.well-known/llms-full.txt",  # RFC 5785完整版
-    "/docs/llms.txt",              # 文档目录
-    "/docs/llms-full.txt",         # 文档完整版
-    "/api/llms.txt",               # API文档
-    "/reference/llms.txt",         # 参考文档
+    "/docs/llms.txt",  # 文档目录
+    "/docs/llms-full.txt",  # 文档完整版
+    "/api/llms.txt",  # API文档
+    "/reference/llms.txt",  # 参考文档
 ]
 ```
 
@@ -212,7 +204,7 @@ from aperag.views.web import web_search_view
 # 方式1: 纯LLM.txt发现
 request = WebSearchRequest(
     search_llms_txt="modelcontextprotocol.io",  # 🆕 直接指定域名
-    max_results=5
+    max_results=5,
 )
 
 response = await web_search_view(request)
@@ -225,9 +217,9 @@ request = WebSearchRequest(
 
 # 方式3: 与常规搜索并行
 request = WebSearchRequest(
-    query="API documentation",                  # 常规搜索
-    search_llms_txt="docs.anthropic.com",     # 🆕 并行LLM.txt搜索
-    max_results=10
+    query="API documentation",  # 常规搜索
+    search_llms_txt="docs.anthropic.com",  # 🆕 并行LLM.txt搜索
+    max_results=10,
 )
 
 response = await web_search_view(request)
@@ -244,38 +236,34 @@ print(f"并行搜索: {response.search_engine}")  # "parallel(2 sources)"
 from aperag.views.web import web_search_view
 from aperag.schema.view_models import WebSearchRequest
 
+
 async def advanced_search_examples():
     """并行搜索的高级用法示例"""
-    
+
     # 1. 仅常规搜索
-    response1 = await web_search_view(WebSearchRequest(
-        query="machine learning tutorials"
-    ))
+    response1 = await web_search_view(WebSearchRequest(query="machine learning tutorials"))
     print(f"常规搜索: {len(response1.results)} 结果")
-    
+
     # 2. 仅LLM.txt发现
-    response2 = await web_search_view(WebSearchRequest(
-        search_llms_txt="modelcontextprotocol.io"
-    ))
+    response2 = await web_search_view(WebSearchRequest(search_llms_txt="modelcontextprotocol.io"))
     print(f"LLM.txt发现: {len(response2.results)} 结果")
-    
+
     # 3. 站点特定搜索
-    response3 = await web_search_view(WebSearchRequest(
-        query="documentation",
-        source="github.com"
-    ))
+    response3 = await web_search_view(WebSearchRequest(query="documentation", source="github.com"))
     print(f"GitHub站内搜索: {len(response3.results)} 结果")
-    
+
     # 4. 🚀 并行组合搜索（推荐）
-    response4 = await web_search_view(WebSearchRequest(
-        query="API guide",                      # 常规搜索
-        source="docs.python.org",              # 站点限制
-        search_llms_txt="docs.anthropic.com",  # 并行LLM.txt搜索
-        max_results=10
-    ))
-    print(f"组合搜索: {response4.query}")           # "API guide + LLM.txt:docs.anthropic.com"
-    print(f"搜索源数: {response4.search_engine}")   # "parallel(2 sources)"
-    print(f"总结果数: {len(response4.results)}")   # 合并去重后的结果
+    response4 = await web_search_view(
+        WebSearchRequest(
+            query="API guide",  # 常规搜索
+            source="docs.python.org",  # 站点限制
+            search_llms_txt="docs.anthropic.com",  # 并行LLM.txt搜索
+            max_results=10,
+        )
+    )
+    print(f"组合搜索: {response4.query}")  # "API guide + LLM.txt:docs.anthropic.com"
+    print(f"搜索源数: {response4.search_engine}")  # "parallel(2 sources)"
+    print(f"总结果数: {len(response4.results)}")  # 合并去重后的结果
 ```
 
 ### 自动结果合并和去重
@@ -284,15 +272,11 @@ async def advanced_search_examples():
 # 并行搜索的结果会自动合并和去重
 async def result_merging_demo():
     """演示结果合并逻辑"""
-    
-    request = WebSearchRequest(
-        query="Python documentation",
-        search_llms_txt="docs.python.org",
-        max_results=8
-    )
-    
+
+    request = WebSearchRequest(query="Python documentation", search_llms_txt="docs.python.org", max_results=8)
+
     response = await web_search_view(request)
-    
+
     # 系统自动执行：
     # 1. 并行启动两个搜索任务
     # 2. 等待所有搜索完成
@@ -300,7 +284,7 @@ async def result_merging_demo():
     # 4. 按URL去重（保留第一次出现的结果）
     # 5. 重新排序（LLM.txt结果优先，然后是常规结果）
     # 6. 限制到max_results数量
-    
+
     print(f"最终结果: {len(response.results)} 个（已去重）")
     print(f"查询描述: {response.query}")  # 显示组合查询信息
 ```
@@ -331,7 +315,7 @@ reader_service = ReaderService()
 # 读取单个URL
 request = WebReadRequest(
     urls="https://example.com/article",
-    timeout=30                          # 1-300秒之间
+    timeout=30,  # 1-300秒之间
 )
 
 response = await reader_service.read(request)
@@ -347,13 +331,9 @@ for result in response.results:
 ```python
 # 批量读取多个URL（最多10个）
 request = WebReadRequest(
-    urls=[
-        "https://example.com/article1",
-        "https://example.com/article2",
-        "https://example.com/article3"
-    ],
-    max_concurrent=3,               # 并发控制
-    timeout=30
+    urls=["https://example.com/article1", "https://example.com/article2", "https://example.com/article3"],
+    max_concurrent=3,  # 并发控制
+    timeout=30,
 )
 
 response = await reader_service.read(request)
@@ -382,18 +362,13 @@ for result in response.results:
 
 ```python
 # 创建JINA读取服务
-reader_service = ReaderService(
-    provider_name="jina",
-    provider_config={
-        "api_key": "your_jina_api_key"
-    }
-)
+reader_service = ReaderService(provider_name="jina", provider_config={"api_key": "your_jina_api_key"})
 
 # 读取网页内容
 request = WebReadRequest(
     urls="https://example.com/article",
-    timeout=30,                     # 请求超时时间
-    locale="zh-CN"                  # 语言地区
+    timeout=30,  # 请求超时时间
+    locale="zh-CN",  # 语言地区
 )
 
 response = await reader_service.read(request)
@@ -410,14 +385,14 @@ for result in response.results:
 ```python
 # 🆕 新的参数组合规则（更加灵活）
 request = WebSearchRequest(
-    query="optional search terms",        # 可选：搜索关键词
-    source="optional domain filter",      # 可选：域名过滤  
-    search_llms_txt="optional llm domain" # 🆕 可选：LLM.txt域名搜索
+    query="optional search terms",  # 可选：搜索关键词
+    source="optional domain filter",  # 可选：域名过滤
+    search_llms_txt="optional llm domain",  # 🆕 可选：LLM.txt域名搜索
 )
 
 # 至少需要提供一种搜索方式：
 # ✅ 仅query                    → 常规搜索
-# ✅ 仅source                   → 站点浏览  
+# ✅ 仅source                   → 站点浏览
 # ✅ 仅search_llms_txt          → LLM.txt发现
 # ✅ query + source             → 站点内搜索
 # ✅ query + search_llms_txt    → 并行搜索
@@ -433,12 +408,12 @@ request = WebSearchRequest(
 ```python
 # 自动验证的参数范围
 request = WebSearchRequest(
-    query="test query",              # 可选，1-1000字符
-    max_results=10,                  # 1-50（view层）/ 1-100（service层）
-    timeout=30,                      # 1-300秒
-    locale="zh-CN",                  # 标准locale格式
-    source="example.com",            # 可选域名或URL
-    search_llms_txt="docs.ai.com"   # 🆕 可选LLM.txt域名
+    query="test query",  # 可选，1-1000字符
+    max_results=10,  # 1-50（view层）/ 1-100（service层）
+    timeout=30,  # 1-300秒
+    locale="zh-CN",  # 标准locale格式
+    source="example.com",  # 可选域名或URL
+    search_llms_txt="docs.ai.com",  # 🆕 可选LLM.txt域名
 )
 
 # 无效参数将抛出详细的ValueError异常
@@ -446,7 +421,7 @@ try:
     response = await web_search_view(request)
 except ValueError as e:
     print(f"参数验证失败: {e}")
-    # 例如: "max_results must be positive" 
+    # 例如: "max_results must be positive"
     #      "At least one search type is required"
 ```
 
@@ -456,10 +431,10 @@ except ValueError as e:
 # URL格式验证（在reader服务中）
 request = WebReadRequest(
     urls=[
-        "https://valid-example.com",      # ✅ 有效
-        "http://also-valid.org",          # ✅ 有效  
-        "not-a-valid-url",                # ❌ 将被拒绝
-        "javascript:alert('xss')"         # ❌ 将被拒绝
+        "https://valid-example.com",  # ✅ 有效
+        "http://also-valid.org",  # ✅ 有效
+        "not-a-valid-url",  # ❌ 将被拒绝
+        "javascript:alert('xss')",  # ❌ 将被拒绝
     ]
 )
 
@@ -474,21 +449,21 @@ request = WebReadRequest(
 # 并行搜索的容错机制
 async def robust_parallel_search():
     """演示并行搜索的错误处理"""
-    
+
     request = WebSearchRequest(
         query="API documentation",
         search_llms_txt="invalid-domain.com",  # 假设这个域名会失败
-        max_results=5
+        max_results=5,
     )
-    
+
     try:
         response = await web_search_view(request)
-        
+
         # 🎯 部分成功的情况：
         # 即使LLM.txt搜索失败，常规搜索成功仍会返回结果
         print(f"成功源数: {response.search_engine}")  # "parallel(1 sources)"
-        print(f"结果数量: {len(response.results)}")    # 仅常规搜索的结果
-        
+        print(f"结果数量: {len(response.results)}")  # 仅常规搜索的结果
+
     except Exception as e:
         # 只有当所有搜索都失败时才会抛出异常
         if "All searches failed" in str(e):
@@ -525,68 +500,54 @@ except Exception as e:
 from aperag.views.web import web_search_view
 from aperag.schema.view_models import WebSearchRequest
 
+
 # 1. 🌟 智能并行搜索（推荐）
 async def intelligent_search(topic: str, domain: str = None):
     """智能搜索：同时执行常规搜索和LLM.txt发现"""
-    
+
     request = WebSearchRequest(
-        query=f"{topic} documentation guide",
-        search_llms_txt=domain or "docs.anthropic.com",
-        max_results=8
+        query=f"{topic} documentation guide", search_llms_txt=domain or "docs.anthropic.com", max_results=8
     )
-    
+
     response = await web_search_view(request)
-    
+
     # 自动获得：
     # - 常规搜索引擎的相关结果
     # - LLM.txt文件中的官方文档
     # - 自动去重的合并结果
-    
+
     return response
+
 
 # 2. 🎯 专项搜索
 async def specialized_search():
     """不同场景的专项搜索"""
-    
+
     # 快速信息搜索
-    general = await web_search_view(WebSearchRequest(
-        query="Python asyncio best practices"
-    ))
-    
+    general = await web_search_view(WebSearchRequest(query="Python asyncio best practices"))
+
     # 官方文档发现
-    official_docs = await web_search_view(WebSearchRequest(
-        search_llms_txt="docs.python.org"
-    ))
-    
+    official_docs = await web_search_view(WebSearchRequest(search_llms_txt="docs.python.org"))
+
     # 社区讨论搜索
-    community = await web_search_view(WebSearchRequest(
-        query="asyncio problems solutions",
-        source="stackoverflow.com"
-    ))
-    
-    return {
-        "general": general.results,
-        "official": official_docs.results,
-        "community": community.results
-    }
+    community = await web_search_view(WebSearchRequest(query="asyncio problems solutions", source="stackoverflow.com"))
+
+    return {"general": general.results, "official": official_docs.results, "community": community.results}
+
 
 # 3. 🔄 批量并行搜索
 async def batch_parallel_search(topics: list):
     """批量执行并行搜索"""
     import asyncio
-    
+
     tasks = []
     for topic in topics:
-        request = WebSearchRequest(
-            query=f"{topic} tutorial",
-            search_llms_txt="docs.anthropic.com",
-            max_results=5
-        )
+        request = WebSearchRequest(query=f"{topic} tutorial", search_llms_txt="docs.anthropic.com", max_results=5)
         tasks.append(web_search_view(request))
-    
+
     # 所有搜索并行执行
     responses = await asyncio.gather(*tasks, return_exceptions=True)
-    
+
     # 处理结果
     successful_results = []
     for i, response in enumerate(responses):
@@ -594,7 +555,7 @@ async def batch_parallel_search(topics: list):
             print(f"搜索 '{topics[i]}' 失败: {response}")
         else:
             successful_results.extend(response.results)
-    
+
     return successful_results
 ```
 
@@ -607,16 +568,19 @@ WebSearch模块已与MCP（Model Context Protocol）接口完全集成：
 import requests
 
 # 通过HTTP API调用并行搜索
-response = requests.post("http://localhost:8000/api/v1/web/search", json={
-    "query": "machine learning tutorial",
-    "search_llms_txt": "docs.anthropic.com",  # 🆕 string类型
-    "max_results": 5
-})
+response = requests.post(
+    "http://localhost:8000/api/v1/web/search",
+    json={
+        "query": "machine learning tutorial",
+        "search_llms_txt": "docs.anthropic.com",  # 🆕 string类型
+        "max_results": 5,
+    },
+)
 
 result = response.json()
-print(f"并行查询: {result['query']}")           # 自动组合查询描述
-print(f"搜索引擎: {result['search_engine']}")   # "parallel(N sources)"
-print(f"结果数量: {len(result['results'])}")    # 合并后的结果
+print(f"并行查询: {result['query']}")  # 自动组合查询描述
+print(f"搜索引擎: {result['search_engine']}")  # "parallel(N sources)"
+print(f"结果数量: {len(result['results'])}")  # 合并后的结果
 ```
 
 ## 🧪 测试指南
@@ -687,58 +651,45 @@ make format
 # 🌟 推荐模式：智能并行搜索
 async def comprehensive_research(topic: str):
     """全面研究某个主题的推荐模式"""
-    
+
     # 第一轮：广度搜索
-    broad_search = await web_search_view(WebSearchRequest(
-        query=f"{topic} overview guide tutorial",
-        search_llms_txt="docs.anthropic.com",  # 官方文档
-        max_results=10
-    ))
-    
+    broad_search = await web_search_view(
+        WebSearchRequest(
+            query=f"{topic} overview guide tutorial",
+            search_llms_txt="docs.anthropic.com",  # 官方文档
+            max_results=10,
+        )
+    )
+
     # 第二轮：深度搜索（基于第一轮结果）
     if broad_search.results:
         # 选择权威域名进行深度搜索
         authority_domains = ["docs.python.org", "github.com", "stackoverflow.com"]
         depth_tasks = []
-        
+
         for domain in authority_domains:
-            request = WebSearchRequest(
-                query=f"{topic} advanced techniques",
-                source=domain,
-                max_results=5
-            )
+            request = WebSearchRequest(query=f"{topic} advanced techniques", source=domain, max_results=5)
             depth_tasks.append(web_search_view(request))
-        
+
         depth_results = await asyncio.gather(*depth_tasks, return_exceptions=True)
-        
+
         # 合并所有结果
         all_results = broad_search.results.copy()
         for result in depth_results:
             if not isinstance(result, Exception):
                 all_results.extend(result.results)
-    
+
     return all_results
+
 
 # 🎯 专项优化：根据场景选择策略
 search_strategies = {
-    "快速概览": lambda topic: WebSearchRequest(
-        query=f"{topic} quick guide",
-        max_results=5
-    ),
-    "官方文档": lambda topic: WebSearchRequest(
-        search_llms_txt="docs.example.com",
-        max_results=3
-    ),
-    "社区实践": lambda topic: WebSearchRequest(
-        query=f"{topic} best practices",
-        source="github.com",
-        max_results=8
-    ),
+    "快速概览": lambda topic: WebSearchRequest(query=f"{topic} quick guide", max_results=5),
+    "官方文档": lambda topic: WebSearchRequest(search_llms_txt="docs.example.com", max_results=3),
+    "社区实践": lambda topic: WebSearchRequest(query=f"{topic} best practices", source="github.com", max_results=8),
     "全面研究": lambda topic: WebSearchRequest(
-        query=f"{topic} comprehensive guide",
-        search_llms_txt="docs.anthropic.com",
-        max_results=15
-    )
+        query=f"{topic} comprehensive guide", search_llms_txt="docs.anthropic.com", max_results=15
+    ),
 }
 ```
 
@@ -748,20 +699,20 @@ search_strategies = {
 # 并行搜索的性能优化
 async def optimized_parallel_search():
     """优化的并行搜索实现"""
-    
+
     # 1. 合理的结果数量分配
     request = WebSearchRequest(
         query="machine learning",
         search_llms_txt="docs.ai.com",
-        max_results=12  # 会自动分配给不同搜索源
+        max_results=12,  # 会自动分配给不同搜索源
     )
-    
+
     # 2. 超时控制（单个搜索源超时不会影响其他源）
     request.timeout = 25  # 推荐20-30秒
-    
+
     # 3. 利用结果缓存（框架自动实现）
     # 相同的搜索参数会复用之前的结果
-    
+
     response = await web_search_view(request)
     return response
 ```
@@ -771,43 +722,35 @@ async def optimized_parallel_search():
 ```python
 async def robust_search_with_fallback(query: str, domains: list):
     """带降级策略的强健搜索"""
-    
+
     # 主要策略：并行搜索
     try:
-        primary_request = WebSearchRequest(
-            query=query,
-            search_llms_txt=domains[0] if domains else None,
-            max_results=10
-        )
-        
+        primary_request = WebSearchRequest(query=query, search_llms_txt=domains[0] if domains else None, max_results=10)
+
         result = await web_search_view(primary_request)
-        
+
         if len(result.results) >= 3:  # 结果足够
             return result
-            
+
     except Exception as e:
         print(f"主要搜索失败: {e}")
-    
+
     # 降级策略1：仅常规搜索
     try:
         fallback1 = WebSearchRequest(query=query, max_results=8)
         result = await web_search_view(fallback1)
-        
+
         if result.results:
             return result
-            
+
     except Exception as e:
         print(f"降级搜索1失败: {e}")
-    
+
     # 降级策略2：站点搜索
     try:
-        fallback2 = WebSearchRequest(
-            query=query,
-            source="stackoverflow.com",
-            max_results=5
-        )
+        fallback2 = WebSearchRequest(query=query, source="stackoverflow.com", max_results=5)
         return await web_search_view(fallback2)
-        
+
     except Exception as e:
         print(f"所有搜索策略都失败: {e}")
         raise
@@ -820,42 +763,38 @@ async def robust_search_with_fallback(query: str, domains: list):
 1. **并行搜索结果数量异常**
    ```python
    # 检查并行搜索的结果分配
-   request = WebSearchRequest(
-       query="test",
-       search_llms_txt="example.com",
-       max_results=10
-   )
-   
+   request = WebSearchRequest(query="test", search_llms_txt="example.com", max_results=10)
+
    response = await web_search_view(request)
    print(f"搜索引擎信息: {response.search_engine}")  # 应显示"parallel(N sources)"
-   print(f"查询描述: {response.query}")              # 应显示组合查询信息
+   print(f"查询描述: {response.query}")  # 应显示组合查询信息
    ```
 
 2. **参数组合验证错误**
    ```python
    # 确保至少提供一个搜索条件
    valid_requests = [
-       WebSearchRequest(query="test"),                    # ✅ 仅query
-       WebSearchRequest(source="example.com"),           # ✅ 仅source  
+       WebSearchRequest(query="test"),  # ✅ 仅query
+       WebSearchRequest(source="example.com"),  # ✅ 仅source
        WebSearchRequest(search_llms_txt="docs.ai.com"),  # ✅ 仅LLM.txt
-       WebSearchRequest(query="test", source="github.com"), # ✅ 组合
+       WebSearchRequest(query="test", source="github.com"),  # ✅ 组合
    ]
-   
-   invalid_request = WebSearchRequest(max_results=5)     # ❌ 缺少搜索条件
+
+   invalid_request = WebSearchRequest(max_results=5)  # ❌ 缺少搜索条件
    ```
 
 3. **LLM.txt搜索无结果**
    ```python
    # LLM.txt搜索需要正确的域名格式
    valid_llm_sources = [
-       "example.com",                              # ✅ 域名
-       "https://example.com/llms.txt",             # ✅ 直接URL
-       "subdomain.example.com"                     # ✅ 子域名
+       "example.com",  # ✅ 域名
+       "https://example.com/llms.txt",  # ✅ 直接URL
+       "subdomain.example.com",  # ✅ 子域名
    ]
-   
+
    invalid_llm_sources = [
-       "not-a-domain",                             # ❌ 无效格式
-       "http://",                                  # ❌ 不完整URL
+       "not-a-domain",  # ❌ 无效格式
+       "http://",  # ❌ 不完整URL
    ]
    ```
 
@@ -873,9 +812,9 @@ async def robust_search_with_fallback(query: str, domains: list):
    # 根据复杂度调整超时
    timeouts = {
        "简单搜索": 15,
-       "并行搜索": 30,      # 🆕 并行搜索需要更多时间
+       "并行搜索": 30,  # 🆕 并行搜索需要更多时间
        "LLM.txt发现": 25,
-       "复杂页面": 45
+       "复杂页面": 45,
    }
    ```
 

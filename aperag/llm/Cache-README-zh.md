@@ -82,7 +82,7 @@ embedding_service = EmbeddingService(
     embedding_service_url="https://api.openai.com/v1",
     embedding_service_api_key="sk-...",
     embedding_max_chunks_in_batch=10,
-    caching=True  # 启用缓存（默认值）
+    caching=True,  # 启用缓存（默认值）
 )
 
 # Completion Service - 禁用缓存（针对特定场景）
@@ -92,7 +92,7 @@ completion_service = CompletionService(
     base_url="https://api.openai.com/v1",
     api_key="sk-...",
     temperature=0.1,
-    caching=False  # 针对此服务禁用缓存
+    caching=False,  # 针对此服务禁用缓存
 )
 
 # Rerank Service - 使用全局设置

@@ -83,7 +83,7 @@ embedding_service = EmbeddingService(
     embedding_service_url="https://api.openai.com/v1",
     embedding_service_api_key="sk-...",
     embedding_max_chunks_in_batch=10,
-    caching=True  # Enable caching (default value)
+    caching=True,  # Enable caching (default value)
 )
 
 # Completion Service - Disable Caching (for specific scenarios)
@@ -93,7 +93,7 @@ completion_service = CompletionService(
     base_url="https://api.openai.com/v1",
     api_key="sk-...",
     temperature=0.1,
-    caching=False  # Disable caching for this specific service
+    caching=False,  # Disable caching for this specific service
 )
 
 # Rerank Service - Use Global Settings

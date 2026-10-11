@@ -21,6 +21,7 @@ def __post_init__(self):
     if self.auto_manage_storages_states:  # 默认为True
         self._run_async_safely(self.initialize_storages, "Storage Initialization")
 
+
 def _run_async_safely(self, async_func, action_name=""):
     loop = always_get_an_event_loop()
     if loop.is_running():
@@ -53,28 +54,29 @@ async def problematic_usage():
 ```python
 # lightrag/kg/shared_storage.py - 模块级全局变量
 _is_multiprocess = None
-_manager = None 
+_manager = None
 _shared_dicts: Optional[Dict[str, Any]] = None
 _pipeline_status_lock: Optional[LockType] = None
 _storage_lock: Optional[LockType] = None
 _graph_db_lock: Optional[LockType] = None
 _initialized = None
 
+
 def initialize_share_data(workers: int = 1):
     global _manager, _shared_dicts, _pipeline_status_lock, _initialized
-    
+
     if _initialized:  # 第二个实例遇到这个检查
         direct_log("Shared-Data already initialized")
         return  # 但可能不符合第二个实例的期望
-    
+
     # 初始化全局共享状态（所有实例共享）
     if workers > 1:
         _manager = Manager()
         _pipeline_status_lock = _manager.Lock()  # 进程间共享锁
-        _shared_dicts = _manager.dict()          # 进程间共享字典
+        _shared_dicts = _manager.dict()  # 进程间共享字典
     else:
-        _pipeline_status_lock = asyncio.Lock()   # 同进程内共享锁
-        _shared_dicts = {}                       # 同进程内共享字典
+        _pipeline_status_lock = asyncio.Lock()  # 同进程内共享锁
+        _shared_dicts = {}  # 同进程内共享字典
 ```
 
 **结果**：即使是不同 `working_dir` 的实例，也会共享同一套全局状态。
@@ -114,9 +116,9 @@ async def apipeline_process_enqueue_documents(self, ...):
 # 多进程模式下仍然共享状态
 if workers > 1:
     _is_multiprocess = True
-    _manager = Manager()                    # 创建进程间通信管理器
-    _pipeline_status_lock = _manager.Lock() # 🚫 所有进程共享这个锁！
-    _shared_dicts = _manager.dict()         # 🚫 所有进程共享这个字典！
+    _manager = Manager()  # 创建进程间通信管理器
+    _pipeline_status_lock = _manager.Lock()  # 🚫 所有进程共享这个锁！
+    _shared_dicts = _manager.dict()  # 🚫 所有进程共享这个字典！
 ```
 
 **结果**：多进程仍然受全局 `pipeline_status["busy"]` 限制，无法实现真正的并发。
@@ -153,17 +155,19 @@ async def apipeline_process_enqueue_documents(self, ...):
 **正确理解**：
 ```python
 # ✅ max_parallel_insert 的实际作用
-await rag.ainsert([
-    "document1",    # 这些文档在单个 ainsert 内部
-    "document2",    # 受 max_parallel_insert=2 控制  
-    "document3",    # 最多2个文档同时处理
-    "document4",    # 其他文档等待前面的完成
-])
+await rag.ainsert(
+    [
+        "document1",  # 这些文档在单个 ainsert 内部
+        "document2",  # 受 max_parallel_insert=2 控制
+        "document3",  # 最多2个文档同时处理
+        "document4",  # 其他文档等待前面的完成
+    ]
+)
 
 # ❌ 不能控制多个 ainsert 调用的并发
 await asyncio.gather(
     rag1.ainsert(["doc1"]),  # 第一个执行
-    rag2.ainsert(["doc2"])   # 被全局锁阻塞
+    rag2.ainsert(["doc2"]),  # 被全局锁阻塞
 )
 ```
 
@@ -208,12 +212,13 @@ import json
 import tempfile
 import concurrent.futures
 
+
 class IsolatedLightRAG:
     """使用完全隔离的子进程运行 LightRAG"""
-    
+
     def __init__(self, working_dir: str):
         self.working_dir = working_dir
-    
+
     def process_documents(self, documents: list[str]) -> dict:
         """通过子进程处理文档"""
         # 创建处理脚本
@@ -230,41 +235,31 @@ async def main():
 result = asyncio.run(main())
 print(json.dumps(result))
 '''
-        
+
         # 启动独立的 Python 进程
-        result = subprocess.run([
-            "python", "-c", script
-        ], capture_output=True, text=True)
-        
+        result = subprocess.run(["python", "-c", script], capture_output=True, text=True)
+
         if result.returncode == 0:
             return json.loads(result.stdout.strip())
         else:
             return {"status": "error", "error": result.stderr}
 
+
 # 使用示例：真正的并发处理
 def parallel_processing():
     """多个文档批次的并发处理"""
-    document_batches = [
-        ["文档1", "文档2"],
-        ["文档3", "文档4"], 
-        ["文档5", "文档6"]
-    ]
-    
-    rags = [
-        IsolatedLightRAG(f"./rag_{i}") 
-        for i in range(len(document_batches))
-    ]
-    
+    document_batches = [["文档1", "文档2"], ["文档3", "文档4"], ["文档5", "文档6"]]
+
+    rags = [IsolatedLightRAG(f"./rag_{i}") for i in range(len(document_batches))]
+
     # 使用线程池并发执行（每个线程启动一个子进程）
     with concurrent.futures.ThreadPoolExecutor() as executor:
-        futures = [
-            executor.submit(rag.process_documents, docs)
-            for rag, docs in zip(rags, document_batches)
-        ]
-        
+        futures = [executor.submit(rag.process_documents, docs) for rag, docs in zip(rags, document_batches)]
+
         results = [future.result() for future in futures]
-    
+
     return results
+
 
 # 运行并发处理
 results = parallel_processing()
@@ -279,20 +274,22 @@ print("并发处理结果:", results)
 from celery import Celery
 import asyncio
 
-app = Celery('lightrag_tasks', broker='redis://localhost:6379')
+app = Celery("lightrag_tasks", broker="redis://localhost:6379")
+
 
 @app.task
 def process_documents_task(documents, working_dir):
     """在独立的 Celery worker 中处理文档"""
+
     def run_lightrag():
         from lightrag import LightRAG
-        
+
         rag = LightRAG(working_dir=working_dir)
-        
+
         # 创建新的事件循环（避免与 Celery 冲突）
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        
+
         try:
             result = loop.run_until_complete(rag.ainsert(documents))
             return {"status": "success", "working_dir": working_dir}
@@ -300,24 +297,21 @@ def process_documents_task(documents, working_dir):
             return {"status": "error", "error": str(e)}
         finally:
             loop.close()
-    
+
     return run_lightrag()
+
 
 # 使用示例
 def distribute_processing():
     """分发任务到多个 Celery worker"""
-    document_batches = [
-        ["文档1", "文档2"],
-        ["文档3", "文档4"],
-        ["文档5", "文档6"]
-    ]
-    
+    document_batches = [["文档1", "文档2"], ["文档3", "文档4"], ["文档5", "文档6"]]
+
     # 提交任务到队列
     jobs = []
     for i, docs in enumerate(document_batches):
         job = process_documents_task.delay(docs, f"./rag_{i}")
         jobs.append(job)
-    
+
     # 等待所有任务完成
     results = [job.get() for job in jobs]
     return results
@@ -331,88 +325,71 @@ def distribute_processing():
 import asyncio
 from typing import List, Dict, Any
 
+
 class StatelessLightRAG:
     """无全局状态的 LightRAG 实现"""
-    
+
     def __init__(self, working_dir: str):
         self.working_dir = working_dir
         # 所有状态都是实例本地的，无全局依赖
         self.tokenizer = self._init_tokenizer()
         self.llm_func = self._init_llm()
         self.embedding_func = self._init_embedding()
-    
+
     async def ainsert(self, documents: List[str]) -> Dict[str, Any]:
         """完全无状态的文档插入"""
         results = []
-        
+
         # 并发处理多个文档（无全局状态限制）
         tasks = [self._process_document(doc) for doc in documents]
         doc_results = await asyncio.gather(*tasks)
-        
-        return {
-            "results": doc_results, 
-            "total_documents": len(documents)
-        }
-    
+
+        return {"results": doc_results, "total_documents": len(documents)}
+
     async def _process_document(self, document: str) -> Dict[str, Any]:
         """处理单个文档"""
         # 1. 文档分块
         chunks = self._chunk_document(document)
-        
+
         # 2. 并发实体抽取（无全局状态限制）
-        entity_tasks = [
-            self._extract_entities_from_chunk(chunk) 
-            for chunk in chunks
-        ]
+        entity_tasks = [self._extract_entities_from_chunk(chunk) for chunk in chunks]
         chunk_results = await asyncio.gather(*entity_tasks)
-        
+
         # 3. 实体关系合并
         merged_entities = self._merge_entities(chunk_results)
-        
+
         # 4. 存储到本地（无共享状态）
         await self._store_to_local(merged_entities, document)
-        
-        return {
-            "document_summary": document[:100] + "...",
-            "entities_count": len(merged_entities),
-            "status": "success"
-        }
-    
+
+        return {"document_summary": document[:100] + "...", "entities_count": len(merged_entities), "status": "success"}
+
     # 实现核心算法但无全局状态依赖
     def _chunk_document(self, content: str) -> List[Dict[str, Any]]:
         """复用 LightRAG 的分块逻辑"""
         pass
-    
+
     async def _extract_entities_from_chunk(self, chunk: Dict[str, Any]):
         """复用 LightRAG 的实体抽取逻辑"""
         pass
-    
+
     def _merge_entities(self, chunk_results: List[Dict[str, Any]]):
         """复用 LightRAG 的实体合并逻辑"""
         pass
 
+
 # 真正并发的使用示例
 async def truly_concurrent_processing():
     """同时处理多个文档集合"""
-    rags = [
-        StatelessLightRAG(f"./stateless_rag_{i}")
-        for i in range(3)
-    ]
-    
-    document_batches = [
-        ["文档1", "文档2"],
-        ["文档3", "文档4"],
-        ["文档5", "文档6"]
-    ]
-    
+    rags = [StatelessLightRAG(f"./stateless_rag_{i}") for i in range(3)]
+
+    document_batches = [["文档1", "文档2"], ["文档3", "文档4"], ["文档5", "文档6"]]
+
     # 真正的并发执行（无全局状态限制）
-    tasks = [
-        rag.ainsert(docs) 
-        for rag, docs in zip(rags, document_batches)
-    ]
-    
+    tasks = [rag.ainsert(docs) for rag, docs in zip(rags, document_batches)]
+
     results = await asyncio.gather(*tasks)
     return results
+
 
 # 运行示例
 if __name__ == "__main__":
