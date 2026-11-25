@@ -1,0 +1,190 @@
+# Copyright 2025 ApeCloud, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Business service for novel chapters."""
+
+import logging
+from typing import List, Optional, Tuple
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from aperag.db.ops import AsyncDatabaseOps, async_db_ops
+from aperag.exceptions import (
+    NovelChapterNotFoundException,
+    NovelChapterNumberConflictException,
+    NovelInvalidOperationException,
+    NovelProjectNotFoundException,
+    NovelVolumeNotFoundException,
+    ValidationException,
+)
+from aperag.novel.models import NovelChapter
+
+logger = logging.getLogger(__name__)
+
+
+class NovelChapterService:
+    def __init__(self, session: AsyncSession = None):
+        if session is None:
+            self.db_ops = async_db_ops
+        else:
+            self.db_ops = AsyncDatabaseOps(session)
+
+    async def _ensure_project_owner(self, project_id: str, user_id: str) -> None:
+        project = await self.db_ops.get_novel_project_by_id(project_id, user_id)
+        if project is None:
+            raise NovelProjectNotFoundException(project_id)
+
+    async def _resolve_chapter(self, chapter_id: str, user_id: str) -> NovelChapter:
+        """Load a chapter and verify the user owns its project."""
+        chapter = await self.db_ops.get_novel_chapter(chapter_id)
+        if chapter is None:
+            raise NovelChapterNotFoundException(chapter_id)
+        # A non-owner must not learn that the chapter exists.
+        project = await self.db_ops.get_novel_project_by_id(chapter.project_id, user_id)
+        if project is None:
+            raise NovelChapterNotFoundException(chapter_id)
+        return chapter
+
+    async def _validate_volume(self, project_id: str, volume_id: str) -> None:
+        """Ensure a chapter's target volume belongs to the same project."""
+        if volume_id is None:
+            return
+        volume = await self.db_ops.get_novel_volume(volume_id, project_id)
+        if volume is None:
+            raise NovelVolumeNotFoundException(volume_id)
+
+    async def create_chapter(
+        self,
+        project_id: str,
+        user_id: str,
+        title: str,
+        chapter_number: Optional[int] = None,
+        volume_id: Optional[str] = None,
+        summary: Optional[str] = None,
+        sort_order: Optional[int] = None,
+    ) -> NovelChapter:
+        """Create a chapter. ``chapter_number`` is auto-assigned when omitted."""
+        await self._ensure_project_owner(project_id, user_id)
+        if not title or not title.strip():
+            raise ValidationException("title is required")
+        await self._validate_volume(project_id, volume_id)
+
+        if chapter_number is None:
+            chapter_number = await self.db_ops.max_novel_chapter_number(project_id) + 1
+        elif await self.db_ops.novel_chapter_number_exists(project_id, chapter_number):
+            raise NovelChapterNumberConflictException(project_id, chapter_number)
+
+        if sort_order is None:
+            sort_order = await self.db_ops.max_novel_chapter_sort_order(project_id) + 1
+
+        chapter = NovelChapter(
+            project_id=project_id,
+            volume_id=volume_id,
+            chapter_number=chapter_number,
+            title=title.strip(),
+            summary=summary,
+            sort_order=sort_order,
+        )
+        try:
+            return await self.db_ops.create_novel_chapter(chapter)
+        except IntegrityError as exc:
+            raise NovelChapterNumberConflictException(project_id, chapter_number) from exc
+
+    async def get_chapter(self, chapter_id: str, user_id: str) -> NovelChapter:
+        return await self._resolve_chapter(chapter_id, user_id)
+
+    async def list_chapters(
+        self,
+        project_id: str,
+        user_id: str,
+        volume_id: Optional[str] = None,
+        status=None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[list[NovelChapter], int]:
+        await self._ensure_project_owner(project_id, user_id)
+        return await self.db_ops.list_novel_chapters_by_project(
+            project_id=project_id, volume_id=volume_id, status=status, page=page, page_size=page_size
+        )
+
+    async def update_chapter(
+        self,
+        chapter_id: str,
+        user_id: str,
+        title: Optional[str] = None,
+        summary: Optional[str] = None,
+        status=None,
+        chapter_number: Optional[int] = None,
+        volume_id: Optional[str] = None,
+        sort_order: Optional[int] = None,
+    ) -> NovelChapter:
+        chapter = await self._resolve_chapter(chapter_id, user_id)
+        if title is not None and not title.strip():
+            raise ValidationException("title must not be empty")
+        await self._validate_volume(chapter.project_id, volume_id)
+
+        if chapter_number is not None and chapter_number != chapter.chapter_number:
+            if await self.db_ops.novel_chapter_number_exists(chapter.project_id, chapter_number, exclude_id=chapter_id):
+                raise NovelChapterNumberConflictException(chapter.project_id, chapter_number)
+
+        values = {
+            "title": title.strip() if title else None,
+            "summary": summary,
+            "status": status,
+            "chapter_number": chapter_number,
+            "volume_id": volume_id,
+            "sort_order": sort_order,
+        }
+        try:
+            updated = await self.db_ops.update_novel_chapter(chapter_id, chapter.project_id, values)
+        except IntegrityError as exc:
+            raise NovelChapterNumberConflictException(chapter.project_id, chapter_number) from exc
+
+        if updated is None:
+            raise NovelChapterNotFoundException(chapter_id)
+        return updated
+
+    async def delete_chapter(self, chapter_id: str, user_id: str) -> None:
+        """Soft delete a chapter. Its revision history is preserved."""
+        chapter = await self._resolve_chapter(chapter_id, user_id)
+        deleted = await self.db_ops.soft_delete_novel_chapter(chapter_id, chapter.project_id)
+        if not deleted:
+            raise NovelChapterNotFoundException(chapter_id)
+
+    async def reorder_chapters(
+        self,
+        project_id: str,
+        user_id: str,
+        ordered_ids: List[str],
+        volume_id: Optional[str] = None,
+    ) -> int:
+        """Reorder chapters. ``ordered_ids`` must be a permutation of the scope."""
+        await self._ensure_project_owner(project_id, user_id)
+        chapters = await self.db_ops.list_novel_chapters_for_reorder(project_id, volume_id=volume_id)
+        existing_ids = {c.id for c in chapters}
+        if set(ordered_ids) != existing_ids or len(ordered_ids) != len(existing_ids):
+            raise NovelInvalidOperationException(
+                "ordered_ids must contain exactly the chapters in scope",
+                {"project_id": project_id, "volume_id": volume_id},
+            )
+        updated = await self.db_ops.reorder_novel_chapters(project_id, ordered_ids)
+        if updated != len(ordered_ids):
+            raise NovelInvalidOperationException(
+                "failed to reorder all chapters", {"project_id": project_id, "updated": updated}
+            )
+        return updated
+
+
+novel_chapter_service = NovelChapterService()

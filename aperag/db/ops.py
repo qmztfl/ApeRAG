@@ -46,6 +46,13 @@ from aperag.db.repositories.setting import (
 )
 from aperag.db.repositories.system import AsyncSystemRepositoryMixin
 from aperag.db.repositories.user import AsyncUserRepositoryMixin
+from aperag.novel.repositories import (
+    AsyncChapterRevisionRepositoryMixin,
+    AsyncNovelChapterRepositoryMixin,
+    AsyncNovelImportJobRepositoryMixin,
+    AsyncNovelProjectRepositoryMixin,
+    AsyncNovelVolumeRepositoryMixin,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +88,11 @@ class AsyncDatabaseOps(
     AsyncPromptTemplateRepositoryMixin,
     AsyncEvaluationRepositoryMixin,
     AsyncQuestionSetRepositoryMixin,
+    AsyncNovelProjectRepositoryMixin,
+    AsyncNovelVolumeRepositoryMixin,
+    AsyncNovelChapterRepositoryMixin,
+    AsyncChapterRevisionRepositoryMixin,
+    AsyncNovelImportJobRepositoryMixin,
 ):
     pass
 

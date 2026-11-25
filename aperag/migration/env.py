@@ -39,6 +39,10 @@ from aperag.db.models import Base
 # automatically discovered - no need to modify this file!
 import aperag.db.models  # noqa: F401
 
+# Novel module models live in a separate module; import it so that
+# autogenerate discovers the novel tables as well.
+import aperag.novel.models  # noqa: F401
+
 target_metadata = Base.metadata
 
 # other values from the config, defined by the needs of env.py,

@@ -89,6 +89,18 @@ class ErrorCode(Enum):
     JSON_PARSING_ERROR = ("JSON_PARSING_ERROR", 2008, HTTPStatus.BAD_REQUEST)
     AGENT_TIMEOUT_ERROR = ("AGENT_TIMEOUT_ERROR", 2009, HTTPStatus.REQUEST_TIMEOUT)
 
+    # Novel errors (2200-2299)
+    NOVEL_PROJECT_NOT_FOUND = ("NOVEL_PROJECT_NOT_FOUND", 2201, HTTPStatus.NOT_FOUND)
+    NOVEL_VOLUME_NOT_FOUND = ("NOVEL_VOLUME_NOT_FOUND", 2202, HTTPStatus.NOT_FOUND)
+    NOVEL_CHAPTER_NOT_FOUND = ("NOVEL_CHAPTER_NOT_FOUND", 2203, HTTPStatus.NOT_FOUND)
+    NOVEL_REVISION_NOT_FOUND = ("NOVEL_REVISION_NOT_FOUND", 2204, HTTPStatus.NOT_FOUND)
+    NOVEL_IMPORT_JOB_NOT_FOUND = ("NOVEL_IMPORT_JOB_NOT_FOUND", 2205, HTTPStatus.NOT_FOUND)
+    NOVEL_CHAPTER_NUMBER_CONFLICT = ("NOVEL_CHAPTER_NUMBER_CONFLICT", 2206, HTTPStatus.CONFLICT)
+    NOVEL_VOLUME_NUMBER_CONFLICT = ("NOVEL_VOLUME_NUMBER_CONFLICT", 2207, HTTPStatus.CONFLICT)
+    NOVEL_CONCURRENT_MODIFICATION = ("NOVEL_CONCURRENT_MODIFICATION", 2208, HTTPStatus.CONFLICT)
+    NOVEL_INVALID_OPERATION = ("NOVEL_INVALID_OPERATION", 2209, HTTPStatus.BAD_REQUEST)
+    NOVEL_COLLECTION_ALREADY_LINKED = ("NOVEL_COLLECTION_ALREADY_LINKED", 2210, HTTPStatus.CONFLICT)
+
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
     # ... and so on
@@ -308,6 +320,108 @@ class CollectionMarketplaceAccessDeniedError(MarketplaceError):
         if reason:
             message += f" - {reason}"
         super().__init__(ErrorCode.FORBIDDEN, message)
+
+
+# Novel module exceptions
+class NovelProjectNotFoundException(BusinessException):
+    """Novel project not found (or not owned by the current user)."""
+
+    def __init__(self, project_id: str = None):
+        message = "Novel project not found"
+        if project_id:
+            message += f": {project_id}"
+        super().__init__(ErrorCode.NOVEL_PROJECT_NOT_FOUND, message, {"project_id": project_id})
+
+
+class NovelVolumeNotFoundException(BusinessException):
+    """Novel volume not found."""
+
+    def __init__(self, volume_id: str = None):
+        message = "Novel volume not found"
+        if volume_id:
+            message += f": {volume_id}"
+        super().__init__(ErrorCode.NOVEL_VOLUME_NOT_FOUND, message, {"volume_id": volume_id})
+
+
+class NovelChapterNotFoundException(BusinessException):
+    """Novel chapter not found."""
+
+    def __init__(self, chapter_id: str = None):
+        message = "Novel chapter not found"
+        if chapter_id:
+            message += f": {chapter_id}"
+        super().__init__(ErrorCode.NOVEL_CHAPTER_NOT_FOUND, message, {"chapter_id": chapter_id})
+
+
+class NovelRevisionNotFoundException(BusinessException):
+    """Chapter revision not found."""
+
+    def __init__(self, revision_id: str = None):
+        message = "Chapter revision not found"
+        if revision_id:
+            message += f": {revision_id}"
+        super().__init__(ErrorCode.NOVEL_REVISION_NOT_FOUND, message, {"revision_id": revision_id})
+
+
+class NovelImportJobNotFoundException(BusinessException):
+    """Novel import job not found."""
+
+    def __init__(self, job_id: str = None):
+        message = "Novel import job not found"
+        if job_id:
+            message += f": {job_id}"
+        super().__init__(ErrorCode.NOVEL_IMPORT_JOB_NOT_FOUND, message, {"job_id": job_id})
+
+
+class NovelChapterNumberConflictException(BusinessException):
+    """A chapter with the same number already exists in the project."""
+
+    def __init__(self, project_id: str, chapter_number: int):
+        super().__init__(
+            ErrorCode.NOVEL_CHAPTER_NUMBER_CONFLICT,
+            f"Chapter number {chapter_number} already exists in project {project_id}",
+            {"project_id": project_id, "chapter_number": chapter_number},
+        )
+
+
+class NovelVolumeNumberConflictException(BusinessException):
+    """A volume with the same number already exists in the project."""
+
+    def __init__(self, project_id: str, volume_number: int):
+        super().__init__(
+            ErrorCode.NOVEL_VOLUME_NUMBER_CONFLICT,
+            f"Volume number {volume_number} already exists in project {project_id}",
+            {"project_id": project_id, "volume_number": volume_number},
+        )
+
+
+class NovelConcurrentModificationException(BusinessException):
+    """The chapter body was modified concurrently; the write is rejected."""
+
+    def __init__(self, chapter_id: str, base_revision_id: str = None):
+        super().__init__(
+            ErrorCode.NOVEL_CONCURRENT_MODIFICATION,
+            f"Chapter {chapter_id} was modified by another writer; reload and retry",
+            {"chapter_id": chapter_id, "base_revision_id": base_revision_id},
+        )
+
+
+class NovelInvalidOperationException(BusinessException):
+    """A novel operation is not allowed in the current state."""
+
+    def __init__(self, message: str, details: Dict[str, Any] = None):
+        super().__init__(ErrorCode.NOVEL_INVALID_OPERATION, message, details)
+
+
+class NovelCollectionAlreadyLinkedException(BusinessException):
+    """The dedicated collection is already linked to another novel project."""
+
+    def __init__(self, collection_id: str):
+        super().__init__(
+            ErrorCode.NOVEL_COLLECTION_ALREADY_LINKED,
+            f"Collection {collection_id} is already linked to a novel project",
+            {"collection_id": collection_id},
+        )
 
 
 # Convenience functions for common exceptions
