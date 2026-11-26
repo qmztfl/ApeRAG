@@ -15,6 +15,7 @@
 """Business service for novel import jobs."""
 
 import logging
+from datetime import timedelta
 from typing import Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +30,35 @@ from aperag.novel.models import ImportJobStatus, NovelImportJob
 from aperag.utils.utils import utc_now
 
 logger = logging.getLogger(__name__)
+
+# ``source_filename`` is stored in a String(512) column.
+MAX_SOURCE_FILENAME_LENGTH = 512
+
+# An import job still in a non-terminal status after this long is treated as
+# abandoned (its worker crashed) and reclaimed by the reconciler.
+DEFAULT_STALE_JOB_TIMEOUT_SECONDS = 3600
+
+
+def _normalize_source_path(source_path: Optional[str]) -> Optional[str]:
+    """Reject absolute / traversal source paths and return a clean relative one.
+
+    ``source_path`` is a client-supplied object-store key; blindly trusting it
+    would allow a caller to point an import at another user's namespace (or
+    outside the ``novel/`` prefix entirely).
+    """
+    if source_path is None:
+        return None
+    path = source_path.strip()
+    if not path:
+        return None
+    normalized = path.replace("\\", "/")
+    first_segment = normalized.split("/", 1)[0]
+    if normalized.startswith("/") or first_segment.endswith(":"):
+        raise ValidationException("source_path must be a relative object path", {"source_path": source_path})
+    segments = [seg for seg in normalized.split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in segments):
+        raise ValidationException("source_path must not contain '..' segments", {"source_path": source_path})
+    return "/".join(segments)
 
 
 class NovelImportService:
@@ -61,18 +91,46 @@ class NovelImportService:
         source_path: Optional[str] = None,
         options: Optional[dict] = None,
     ) -> NovelImportJob:
-        """Create a pending import job."""
+        """Create a pending import job.
+
+        Validates the client-supplied source before persisting: the filename
+        must pass the same extension whitelist / size limit as a regular upload,
+        and ``source_path`` (when given) must stay inside the ``novel/``
+        namespace. Unknown ``file_size`` is treated as 0 (the object store
+        enforces the real limit again when the file is read).
+        """
         await self._ensure_project_owner(project_id, user_id)
-        if not source_filename or not source_filename.strip():
+
+        filename = (source_filename or "").strip()
+        if not filename:
             raise ValidationException("source_filename is required")
+        if len(filename) > MAX_SOURCE_FILENAME_LENGTH:
+            raise ValidationException("source_filename is too long", {"max_length": MAX_SOURCE_FILENAME_LENGTH})
+        if "/" in filename or "\\" in filename:
+            raise ValidationException("source_filename must be a bare filename", {"source_filename": source_filename})
         if not source_format or not source_format.strip():
             raise ValidationException("source_format is required")
+        fmt = source_format.strip()
+
+        declared_size = 0
+        if isinstance(options, dict) and options.get("file_size") is not None:
+            try:
+                declared_size = int(options["file_size"])
+            except (TypeError, ValueError):
+                raise ValidationException("options.file_size must be an integer")
+
+        # Reuse the document service validator so import sources obey the same
+        # extension whitelist and size cap as the regular upload flow, instead
+        # of re-implementing (and drifting from) that policy here.
+        from aperag.service.document_service import document_service
+
+        document_service._validate_file(filename, declared_size)
 
         job = NovelImportJob(
             project_id=project_id,
-            source_path=source_path,
-            source_filename=source_filename.strip(),
-            source_format=source_format.strip(),
+            source_path=_normalize_source_path(source_path),
+            source_filename=filename,
+            source_format=fmt,
             status=ImportJobStatus.PENDING,
             progress=0,
             options=options if options is not None else {},
@@ -151,6 +209,33 @@ class NovelImportService:
         if updated is None:
             raise NovelImportJobNotFoundException(job_id)
         return updated
+
+    async def fail_stale_jobs(self, timeout_seconds: int = DEFAULT_STALE_JOB_TIMEOUT_SECONDS, limit: int = 100) -> dict:
+        """Fail import jobs abandoned in a non-terminal status (worker crash).
+
+        A job that is claimed (``RUNNING``) by a worker that then crashes would
+        otherwise stay in flight forever; this makes the failure observable and
+        the job retryable instead of silently stuck.
+        """
+        cutoff = utc_now() - timedelta(seconds=timeout_seconds)
+        stale = await self.db_ops.list_stale_novel_import_jobs(
+            statuses=[ImportJobStatus.PENDING, ImportJobStatus.RUNNING],
+            older_than=cutoff,
+            limit=limit,
+        )
+        failed = 0
+        for job in stale:
+            updated = await self.db_ops.update_novel_import_job(
+                job.id,
+                {
+                    "status": ImportJobStatus.FAILED,
+                    "error_message": "import job abandoned (no worker progress); marked failed by reconciler",
+                    "completed_at": utc_now(),
+                },
+            )
+            if updated is not None:
+                failed += 1
+        return {"candidates": len(stale), "failed": failed}
 
     async def get_import_result(self, job_id: str, user_id: str) -> dict:
         """Return a lightweight snapshot of an import job's result."""

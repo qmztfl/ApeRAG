@@ -940,3 +940,102 @@ def process_evaluation_item_task(self, evaluation_id: str, item_id: str) -> Any:
         logger.error(f"Failed to process item {item_id}: {e}", exc_info=True)
         # You might want a different retry policy for item tasks
         raise self.retry(exc=e, countdown=60, max_retries=3)
+
+
+# ========== Novel Tasks ==========
+
+@asynccontextmanager
+async def _new_async_session():
+    """Open a session on a dedicated engine, for use inside ``asyncio.run``.
+
+    Mirrors ``_new_async_engine``: a dedicated engine avoids reusing connections
+    that were opened in a previous event loop.
+    """
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import sessionmaker
+
+    from aperag.config import new_async_engine
+
+    engine = new_async_engine()
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with async_session() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@current_app.task
+def gc_novel_orphan_contents_task():
+    """Periodic task that reclaims orphaned novel chapter-body objects."""
+    try:
+        async def execute():
+            from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService
+
+            async with _new_async_session() as session:
+                service = ChapterDocumentSyncService(session=session)
+                return await service.gc_orphan_contents()
+
+        import asyncio
+        result = asyncio.run(execute())
+        logger.info(f"Novel orphan content GC completed: {result}")
+        return result
+    except Exception as e:
+        logger.error(f"Novel orphan content GC failed: {e}", exc_info=True)
+        raise
+
+
+@current_app.task
+def retry_novel_document_sync_task():
+    """Periodic task that retries mirror-Document sync for every lagging chapter."""
+    try:
+        async def execute():
+            from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService
+
+            async with _new_async_session() as session:
+                service = ChapterDocumentSyncService(session=session)
+                owners = await service.db_ops.list_novel_project_owners()
+                summary = {"projects": 0, "candidates": 0, "synced": 0, "failed": 0}
+                for project_id, user_id in owners:
+                    try:
+                        result = await service.retry_pending_sync(project_id, user_id)
+                    except Exception as exc:
+                        await session.rollback()
+                        logger.warning(f"Novel document sync retry failed for project {project_id}: {exc}")
+                        continue
+                    await session.commit()
+                    summary["projects"] += 1
+                    summary["candidates"] += result.get("candidates", 0)
+                    summary["synced"] += result.get("synced", 0)
+                    summary["failed"] += result.get("failed", 0)
+                return summary
+
+        import asyncio
+        result = asyncio.run(execute())
+        logger.info(f"Novel document sync retry completed: {result}")
+        return result
+    except Exception as e:
+        logger.error(f"Novel document sync retry failed: {e}", exc_info=True)
+        raise
+
+
+@current_app.task
+def reconcile_novel_import_jobs_task():
+    """Periodic task that fails novel import jobs abandoned by a crashed worker."""
+    try:
+        async def execute():
+            from aperag.service.novel_import_service import NovelImportService
+
+            async with _new_async_session() as session:
+                service = NovelImportService(session=session)
+                result = await service.fail_stale_jobs()
+                await session.commit()
+                return result
+
+        import asyncio
+        result = asyncio.run(execute())
+        logger.info(f"Novel import job reconciliation completed: {result}")
+        return result
+    except Exception as e:
+        logger.error(f"Novel import job reconciliation failed: {e}", exc_info=True)
+        raise

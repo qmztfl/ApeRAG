@@ -14,9 +14,11 @@
 
 """Shared fixtures for novel unit tests.
 
-The novel tables are created in an in-memory SQLite database. Only the five
-novel tables are created because all cross-module references (user_id,
-collection_id, document_id) are application-level, not real foreign keys.
+The novel tables are created in an in-memory SQLite database. Cross-module
+references (user_id, collection_id, document_id) are application-level, not real
+foreign keys, but the services do read a few core ApeRAG tables to enforce
+ownership (``collection``) and quotas (``document``/``user_quota``), so those are
+created too.
 """
 
 import pytest_asyncio
@@ -32,6 +34,11 @@ NOVEL_TABLES = [
     "novel_chapter",
     "chapter_revision",
     "novel_import_job",
+    # Core ApeRAG tables the novel services consult for ownership/quotas.
+    "collection",
+    "document",
+    "document_index",
+    "user_quota",
 ]
 
 

@@ -48,6 +48,7 @@ from aperag.db.models import (
     DocumentIndex,
     DocumentIndexStatus,
     DocumentStatus,
+    UserQuota,
 )
 from aperag.exceptions import NovelConcurrentModificationException
 from aperag.novel.content_store import NovelContentStore
@@ -72,6 +73,8 @@ SYNC_TABLES = [
     "collection",
     "document",
     "document_index",
+    # Creating a mirror Document consumes the same quotas as a regular upload.
+    "user_quota",
 ]
 
 
@@ -157,7 +160,19 @@ async def _add_collection(session, user_id="user1"):
     return collection
 
 
+async def _seed_quota(session, user_id):
+    """Give ``user_id`` generous quotas so mirror-Document creation is allowed.
+
+    The sync path routes Document creation through the same quota check as a
+    regular upload, which requires an existing ``user_quota`` row.
+    """
+    for key in ("max_document_count", "max_document_count_per_collection"):
+        session.add(UserQuota(user=user_id, key=key, quota_limit=10_000, current_usage=0))
+    await session.flush()
+
+
 async def _make_project(session, project_service, *, with_collection=True, user_id="user1"):
+    await _seed_quota(session, user_id)
     collection = await _add_collection(session, user_id) if with_collection else None
     project = await project_service.create_project(
         user_id=user_id, title="Novel", collection_id=collection.id if collection else None
@@ -412,8 +427,8 @@ async def test_save_revision_rejects_stale_base(sync_session, project_service, c
 # --------------------------------------------------------------------------- #
 
 
-async def test_failed_db_write_leaves_no_orphan_object(
-    sync_session, project_service, chapter_service, revision_service, content_store, monkeypatch
+async def test_failed_db_write_leaves_orphan_reclaimed_by_gc(
+    sync_session, project_service, chapter_service, revision_service, sync_service, content_store, monkeypatch
 ):
     project, _ = await _make_project(sync_session, project_service)
     chapter = await chapter_service.create_chapter(project.id, "user1", title="C1")
@@ -421,15 +436,57 @@ async def test_failed_db_write_leaves_no_orphan_object(
     async def _boom(*args, **kwargs):
         raise RuntimeError("database unavailable")
 
-    # Object is written first; the DB transaction then fails.
+    # The body object is written first; the DB transaction then fails and no
+    # revision row is persisted. The object is deliberately left in place:
+    # inline deletion would race with a concurrent writer that reuses the same
+    # content-addressed path, so the GC sweep is the crash-safe backstop.
     monkeypatch.setattr(revision_service.db_ops, "create_chapter_revision_atomic", _boom)
 
     with pytest.raises(RuntimeError):
         await revision_service.save_revision(chapter.id, "user1", "orphan body")
 
     orphan_path = content_store.build_path(project.id, chapter.id, sha256_hex("orphan body"), "markdown")
-    assert await content_store.content_exists(orphan_path) is False
     assert await revision_service.db_ops.count_chapter_revisions(chapter.id) == 0
+    assert await content_store.content_exists(orphan_path) is True
+
+    result = await sync_service.gc_orphan_contents(project.id)
+    assert result["deleted"] == 1
+    assert await content_store.content_exists(orphan_path) is False
+
+
+async def test_gc_keeps_object_reused_by_a_committed_revision(
+    sync_session, project_service, chapter_service, revision_service, sync_service, content_store, monkeypatch
+):
+    """A failed writer must never let the GC delete a live revision's body.
+
+    Both writers target the same content-addressed path (identical chapter and
+    body). The first write fails at the DB layer but leaves the object behind;
+    the second write commits a revision that references that very object. The GC
+    must therefore keep it.
+    """
+    project, _ = await _make_project(sync_session, project_service)
+    chapter = await chapter_service.create_chapter(project.id, "user1", title="C1")
+
+    original = revision_service.db_ops.create_chapter_revision_atomic
+    fail_writes = {"on": True}
+
+    async def _maybe_boom(*args, **kwargs):
+        if fail_writes["on"]:
+            raise RuntimeError("database unavailable")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(revision_service.db_ops, "create_chapter_revision_atomic", _maybe_boom)
+
+    with pytest.raises(RuntimeError):
+        await revision_service.save_revision(chapter.id, "user1", "shared body")
+
+    fail_writes["on"] = False
+    rev = await revision_service.save_revision(chapter.id, "user1", "shared body")
+    assert rev.content_path == content_store.build_path(project.id, chapter.id, sha256_hex("shared body"), "markdown")
+
+    result = await sync_service.gc_orphan_contents(project.id)
+    assert result["deleted"] == 0
+    assert await content_store.content_exists(rev.content_path) is True
 
 
 async def test_gc_removes_only_unreferenced_objects(
@@ -448,3 +505,25 @@ async def test_gc_removes_only_unreferenced_objects(
     assert result["deleted"] == 1
     assert await content_store.content_exists(orphan_path) is False
     assert await content_store.content_exists(rev.content_path) is True
+
+
+async def test_gc_scoped_to_user_only_touches_owned_projects(
+    sync_session, project_service, chapter_service, sync_service, content_store
+):
+    mine, _ = await _make_project(sync_session, project_service, user_id="user1")
+    theirs, _ = await _make_project(sync_session, project_service, user_id="user2")
+    my_chapter = await chapter_service.create_chapter(mine.id, "user1", title="Mine")
+    their_chapter = await chapter_service.create_chapter(theirs.id, "user2", title="Theirs")
+
+    my_orphan = content_store.build_path(mine.id, my_chapter.id, "aaaa", "markdown")
+    their_orphan = content_store.build_path(theirs.id, their_chapter.id, "bbbb", "markdown")
+    await content_store.store.put(my_orphan, b"mine")
+    await content_store.store.put(their_orphan, b"theirs")
+
+    # A user-scoped sweep must not reach another tenant's objects.
+    result = await sync_service.gc_orphan_contents(user_id="user1")
+
+    assert result["user_id"] == "user1"
+    assert result["deleted"] == 1
+    assert await content_store.content_exists(my_orphan) is False
+    assert await content_store.content_exists(their_orphan) is True

@@ -30,7 +30,8 @@ that must happen atomically to keep revision numbers concurrency safe.
 """
 
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from datetime import datetime
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -105,6 +106,29 @@ class AsyncNovelProjectRepositoryMixin(AsyncRepositoryProtocol):
             )
             result = await session.execute(stmt)
             return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def list_novel_project_ids_by_user(self, user_id: str) -> List[str]:
+        """List the ids of all active projects owned by ``user_id`` (for scoped GC)."""
+
+        async def _query(session: AsyncSession):
+            stmt = select(NovelProject.id).where(
+                NovelProject.user_id == user_id,
+                NovelProject.gmt_deleted.is_(None),
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_novel_project_owners(self) -> List[Tuple[str, str]]:
+        """List ``(project_id, user_id)`` for all active projects (background maintenance)."""
+
+        async def _query(session: AsyncSession):
+            stmt = select(NovelProject.id, NovelProject.user_id).where(NovelProject.gmt_deleted.is_(None))
+            result = await session.execute(stmt)
+            return [(row[0], row[1]) for row in result.all()]
 
         return await self._execute_query(_query)
 
@@ -504,6 +528,7 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
         size: int,
         object_path: str,
         metadata: str,
+        on_create: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Document]:
         """Point a chapter's mirror Document at ``revision_id`` atomically.
 
@@ -518,7 +543,9 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
         never push a stale body over a newer one.
 
         Returns the updated/created Document, or ``None`` when the chapter is
-        missing or has moved on.
+        missing or has moved on. ``on_create`` (when provided) is awaited inside
+        the same transaction, right before a brand new Document row is added, so
+        the caller can enforce quotas atomically with the insert.
         """
 
         async def _operation(session: AsyncSession):
@@ -568,6 +595,9 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
                 )
 
             if document is None:
+                if on_create is not None:
+                    # Quotas are consumed only when a new Document row is added.
+                    await on_create(session)
                 document = Document(
                     user=user,
                     name=document_name,
@@ -575,6 +605,7 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
                     size=size,
                     collection_id=collection_id,
                     content_hash=content_hash,
+                    object_path=object_path,
                     doc_metadata=metadata,
                 )
                 session.add(document)
@@ -586,6 +617,7 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
                 document.name = document_name
                 document.size = size
                 document.content_hash = content_hash
+                document.object_path = object_path
                 document.doc_metadata = metadata
                 document.status = DocumentStatus.PENDING
                 document.gmt_updated = utc_now()
@@ -704,15 +736,6 @@ class AsyncChapterRevisionRepositoryMixin(AsyncRepositoryProtocol):
     async def count_chapter_revisions(self, chapter_id: str) -> int:
         async def _query(session: AsyncSession):
             stmt = select(func.count(ChapterRevision.id)).where(ChapterRevision.chapter_id == chapter_id)
-            return await session.scalar(stmt) or 0
-
-        return await self._execute_query(_query)
-
-    async def count_chapter_revisions_by_content_path(self, content_path: str) -> int:
-        """Count revisions referencing an object path (used for safe cleanup)."""
-
-        async def _query(session: AsyncSession):
-            stmt = select(func.count(ChapterRevision.id)).where(ChapterRevision.content_path == content_path)
             return await session.scalar(stmt) or 0
 
         return await self._execute_query(_query)
@@ -880,6 +903,31 @@ class AsyncNovelImportJobRepositoryMixin(AsyncRepositoryProtocol):
             items = list(result.scalars().all())
             total = await session.scalar(select(func.count(NovelImportJob.id)).where(*conditions))
             return items, total
+
+        return await self._execute_query(_query)
+
+    async def list_stale_novel_import_jobs(
+        self, statuses: List[str], older_than: datetime, limit: int = 100
+    ) -> List[NovelImportJob]:
+        """List import jobs still in one of ``statuses`` that were created before ``older_than``.
+
+        Used by the periodic reconciler to reclaim jobs abandoned by a crashed
+        worker. ``gmt_created`` is the reference so a job that never started
+        (still ``PENDING``) is reclaimed too.
+        """
+
+        async def _query(session: AsyncSession):
+            stmt = (
+                select(NovelImportJob)
+                .where(
+                    NovelImportJob.status.in_(statuses),
+                    NovelImportJob.gmt_created < older_than,
+                )
+                .order_by(NovelImportJob.gmt_created.asc())
+                .limit(limit)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
 
         return await self._execute_query(_query)
 

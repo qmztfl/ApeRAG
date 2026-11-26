@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from aperag.config import async_engine as global_async_engine
 from aperag.config import get_async_database_url, settings
-from aperag.db.models import Base, Collection, CollectionStatus, CollectionType
+from aperag.db.models import Base, Collection, CollectionStatus, CollectionType, UserQuota
 from aperag.novel import models as novel_models  # noqa: F401  register novel tables
 
 NOVEL_TABLES = [
@@ -148,6 +148,10 @@ async def pg_collection(pg_engine, pg_user):
             config="{}",
         )
         session.add(collection)
+        # Mirroring a chapter body creates a core ``document`` row, which routes
+        # through the regular upload quota check and therefore needs quota rows.
+        for key in ("max_document_count", "max_document_count_per_collection"):
+            session.add(UserQuota(user=pg_user, key=key, quota_limit=10_000, current_usage=0))
         await session.commit()
         collection_id = collection.id
 
@@ -162,3 +166,4 @@ async def pg_collection(pg_engine, pg_user):
         )
         await conn.execute(text("DELETE FROM document WHERE collection_id = :cid"), {"cid": collection_id})
         await conn.execute(text("DELETE FROM collection WHERE id = :cid"), {"cid": collection_id})
+        await conn.execute(text('DELETE FROM user_quota WHERE "user" = :uid'), {"uid": pg_user})

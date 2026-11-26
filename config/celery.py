@@ -60,6 +60,18 @@ app.conf.beat_schedule = {
         'task': 'config.celery_tasks.reconcile_evaluations_task',
         'schedule': 300.0,  # Run every 5 minute
     },
+    'novel-gc-orphan-contents': {
+        'task': 'config.celery_tasks.gc_novel_orphan_contents_task',
+        'schedule': 1800.0,  # Run every 30 minutes
+    },
+    'novel-retry-document-sync': {
+        'task': 'config.celery_tasks.retry_novel_document_sync_task',
+        'schedule': 300.0,  # Run every 5 minutes
+    },
+    'novel-reconcile-import-jobs': {
+        'task': 'config.celery_tasks.reconcile_novel_import_jobs_task',
+        'schedule': 900.0,  # Run every 15 minutes
+    },
 }
 
 # Set up task routes if local queue is specified

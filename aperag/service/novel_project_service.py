@@ -20,9 +20,11 @@ from typing import Optional, Tuple
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aperag.db.models import CollectionStatus, CollectionType
 from aperag.db.ops import AsyncDatabaseOps, async_db_ops
 from aperag.exceptions import (
     NovelCollectionAlreadyLinkedException,
+    NovelInvalidOperationException,
     NovelProjectNotFoundException,
     ValidationException,
 )
@@ -38,6 +40,29 @@ class NovelProjectService:
         else:
             self.db_ops = AsyncDatabaseOps(session)
 
+    async def _validate_collection(self, collection_id: str, user_id: str) -> None:
+        """Ensure a to-be-linked collection exists, is owned by ``user_id`` and usable.
+
+        ``query_collection`` already scopes the lookup to the owner and excludes
+        soft-deleted rows, so a collection owned by a different user is
+        indistinguishable from a missing one (no cross-user information leak).
+        """
+        collection = await self.db_ops.query_collection(user_id, collection_id)
+        if collection is None:
+            raise NovelInvalidOperationException(
+                "collection not found or not owned by user",
+                {"collection_id": collection_id},
+            )
+        if collection.type != CollectionType.DOCUMENT or collection.status != CollectionStatus.ACTIVE:
+            raise NovelInvalidOperationException(
+                "collection must be an active document collection",
+                {
+                    "collection_id": collection_id,
+                    "collection_type": collection.type,
+                    "collection_status": collection.status,
+                },
+            )
+
     async def create_project(
         self,
         user_id: str,
@@ -52,6 +77,7 @@ class NovelProjectService:
             raise ValidationException("title is required")
 
         if collection_id:
+            await self._validate_collection(collection_id, user_id)
             existing = await self.db_ops.get_novel_project_by_collection_id(collection_id)
             if existing is not None:
                 raise NovelCollectionAlreadyLinkedException(collection_id)
@@ -102,6 +128,7 @@ class NovelProjectService:
             raise ValidationException("title must not be empty")
 
         if collection_id:
+            await self._validate_collection(collection_id, user_id)
             existing = await self.db_ops.get_novel_project_by_collection_id(collection_id)
             if existing is not None and existing.id != project_id:
                 raise NovelCollectionAlreadyLinkedException(collection_id)

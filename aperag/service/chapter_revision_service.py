@@ -24,7 +24,6 @@ This is where the write concurrency rules live:
 - rolling back to an old revision always creates a *new* revision.
 """
 
-import logging
 from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,8 +44,6 @@ from aperag.novel.repositories import (
     REVISION_WRITE_NOT_FOUND,
 )
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService, chapter_document_sync_service
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_CONTENT_FORMAT = "markdown"
 
@@ -127,10 +124,14 @@ class ChapterRevisionService:
                 return current_revision
 
         word_count = count_words(content)
-        # The object is written *before* the transaction; ``created`` tells us
-        # whether this call introduced a new object (and may therefore be the one
-        # responsible for cleaning it up if the transaction later fails).
-        content_path, created = await self.content_store.save_content_if_absent(
+        # The body object is content-addressed and written *before* the
+        # transaction. When the transaction later fails the freshly written
+        # object may be left unreferenced; it is reclaimed by the periodic
+        # ``gc_orphan_contents`` sweep rather than deleted inline here. Inline
+        # deletion is unsafe: a concurrent writer saving identical content reuses
+        # the same content-addressed object, and deleting it while that writer's
+        # transaction is still uncommitted would destroy a live revision's body.
+        content_path, _ = await self.content_store.save_content_if_absent(
             project_id=project_id,
             chapter_id=chapter_id,
             content_hash=new_hash,
@@ -160,16 +161,14 @@ class ChapterRevisionService:
                 expected_revision_id=expected_revision_id,
             )
         except Exception:
-            # DB transaction failed after the object was written: remove the
-            # now-untracked object so it cannot become a permanent orphan.
-            await self._compensate_orphan_content(content_path, created)
+            # The body object may now be unreferenced; ``gc_orphan_contents``
+            # reclaims it (see the note above on why inline deletion is unsafe).
             raise
 
         if result.status != REVISION_WRITE_CREATED:
             # No new revision was persisted (missing chapter, lost the optimistic
             # race, or the body was already current): the freshly written object,
-            # if any, is unreferenced.
-            await self._compensate_orphan_content(content_path, created)
+            # if any, is unreferenced and will be reclaimed by the GC sweep.
             if result.status == REVISION_WRITE_NOT_FOUND:
                 raise NovelChapterNotFoundException(chapter_id)
             if result.status == REVISION_WRITE_CONFLICT:
@@ -186,22 +185,6 @@ class ChapterRevisionService:
             raise_on_failure=False,
         )
         return result.revision
-
-    async def _compensate_orphan_content(self, content_path: Optional[str], created: bool) -> None:
-        """Best-effort removal of an object written by a failed save.
-
-        Only objects we just created are considered, and only when no revision
-        references the path, so a concurrent writer that reuses the same
-        content-addressed object is never affected.
-        """
-        if not content_path or not created:
-            return
-        try:
-            referencing = await self.db_ops.count_chapter_revisions_by_content_path(content_path)
-            if referencing == 0:
-                await self.content_store.delete_content(content_path)
-        except Exception as exc:  # pragma: no cover - cleanup is best effort
-            logger.warning("Failed to clean up orphan content %s: %s", content_path, exc)
 
     async def rollback_to_revision(
         self,

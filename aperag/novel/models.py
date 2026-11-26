@@ -221,7 +221,7 @@ class ChapterRevision(Base):
     chapter_id = Column(String(24), ForeignKey("novel_chapter.id", ondelete="CASCADE"), nullable=False, index=True)
     revision_number = Column(Integer, nullable=False)
     content_hash = Column(String(64), nullable=False, index=True)  # SHA-256 hex of the content
-    content_path = Column(Text, nullable=True)  # Object store path
+    content_path = Column(Text, nullable=True, index=True)  # Object store path
     content_format = Column(String(32), nullable=False, default="markdown")
     word_count = Column(Integer, nullable=False, default=0)
     change_summary = Column(Text, nullable=True)

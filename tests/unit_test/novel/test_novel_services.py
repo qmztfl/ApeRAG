@@ -22,6 +22,7 @@ object store, so no network is required.
 
 import pytest
 
+from aperag.db.models import Collection, CollectionStatus, CollectionType
 from aperag.exceptions import (
     NovelChapterNotFoundException,
     NovelChapterNumberConflictException,
@@ -90,6 +91,22 @@ async def _make_project(project_service, user_id="user1", title="Novel"):
     return await project_service.create_project(user_id=user_id, title=title)
 
 
+async def _add_collection(
+    session, collection_id, user_id="user1", *, status=CollectionStatus.ACTIVE, ctype=CollectionType.DOCUMENT
+):
+    collection = Collection(
+        id=collection_id,
+        title=f"Collection {collection_id}",
+        user=user_id,
+        status=status,
+        type=ctype,
+        config="{}",
+    )
+    session.add(collection)
+    await session.flush()
+    return collection
+
+
 # --------------------------------------------------------------------------- #
 # Project service
 # --------------------------------------------------------------------------- #
@@ -130,7 +147,7 @@ async def test_project_update_and_soft_delete(project_service):
         await project_service.delete_project(project.id, "user1")
 
 
-async def test_project_list_and_collection_uniqueness(project_service):
+async def test_project_list_and_collection_uniqueness(project_service, novel_session):
     await _make_project(project_service, title="A")
     await _make_project(project_service, title="B")
 
@@ -138,6 +155,7 @@ async def test_project_list_and_collection_uniqueness(project_service):
     assert total == 2
     assert {p.title for p in items} == {"A", "B"}
 
+    await _add_collection(novel_session, "col1")
     linked = await project_service.create_project(user_id="user1", title="C", collection_id="col1")
     assert linked.collection_id == "col1"
 
@@ -145,7 +163,9 @@ async def test_project_list_and_collection_uniqueness(project_service):
         await project_service.create_project(user_id="user1", title="D", collection_id="col1")
 
 
-async def test_project_update_collection_rejects_duplicate(project_service):
+async def test_project_update_collection_rejects_duplicate(project_service, novel_session):
+    await _add_collection(novel_session, "col1")
+    await _add_collection(novel_session, "col2")
     first = await project_service.create_project(user_id="user1", title="A", collection_id="col1")
     second = await project_service.create_project(user_id="user1", title="B", collection_id="col2")
 
@@ -156,6 +176,25 @@ async def test_project_update_collection_rejects_duplicate(project_service):
     # Re-pointing the first project at its own collection is a no-op.
     same = await project_service.update_project(first.id, "user1", collection_id="col1")
     assert same.collection_id == "col1"
+
+
+async def test_project_cannot_link_missing_or_foreign_collection(project_service, novel_session):
+    # A collection owned by another user must be indistinguishable from missing.
+    await _add_collection(novel_session, "col-other", user_id="user2")
+    with pytest.raises(NovelInvalidOperationException):
+        await project_service.create_project(user_id="user1", title="X", collection_id="col-other")
+    with pytest.raises(NovelInvalidOperationException):
+        await project_service.create_project(user_id="user1", title="Y", collection_id="col-missing")
+
+
+async def test_project_rejects_non_document_or_inactive_collection(project_service, novel_session):
+    await _add_collection(novel_session, "col-chat", ctype=CollectionType.CHAT)
+    await _add_collection(novel_session, "col-inactive", status=CollectionStatus.INACTIVE)
+
+    with pytest.raises(NovelInvalidOperationException):
+        await project_service.create_project(user_id="user1", title="A", collection_id="col-chat")
+    with pytest.raises(NovelInvalidOperationException):
+        await project_service.create_project(user_id="user1", title="B", collection_id="col-inactive")
 
 
 # --------------------------------------------------------------------------- #

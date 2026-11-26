@@ -32,7 +32,7 @@ from typing import List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aperag.db.models import Document, DocumentIndexType
+from aperag.db.models import CollectionStatus, CollectionType, Document, DocumentIndexType
 from aperag.db.ops import AsyncDatabaseOps, async_db_ops
 from aperag.exceptions import (
     NovelChapterNotFoundException,
@@ -104,18 +104,30 @@ class ChapterDocumentSyncService:
             raise NovelChapterNotFoundException(chapter_id)
         return chapter, project
 
-    async def _resolve_collection(self, project: NovelProject):
+    async def _resolve_collection(self, project: NovelProject, user_id: str):
         collection_id = project.collection_id
         if not collection_id:
             raise NovelInvalidOperationException(
                 "project has no dedicated collection to sync documents into",
                 {"project_id": project.id},
             )
-        collection = await self.db_ops.query_collection_by_id(collection_id)
+        # Scope the lookup to the owner so a project can never mirror documents
+        # into a collection owned by another user.
+        collection = await self.db_ops.query_collection(user_id, collection_id)
         if collection is None:
             raise NovelInvalidOperationException(
                 "project dedicated collection not found",
                 {"project_id": project.id, "collection_id": collection_id},
+            )
+        if collection.type != CollectionType.DOCUMENT or collection.status != CollectionStatus.ACTIVE:
+            raise NovelInvalidOperationException(
+                "project dedicated collection is not an active document collection",
+                {
+                    "project_id": project.id,
+                    "collection_id": collection_id,
+                    "collection_type": collection.type,
+                    "collection_status": collection.status,
+                },
             )
         return collection
 
@@ -127,11 +139,19 @@ class ChapterDocumentSyncService:
         Returns ``None`` when the chapter has moved on to a newer revision (the
         write is intentionally dropped so a stale body can never win).
         """
-        collection = await self._resolve_collection(project)
+        collection = await self._resolve_collection(project, user_id)
         index_types = index_types_for_collection(collection.config)
         document_name = document_name_for_chapter(chapter_id, revision.content_format)
 
+        # The body object was written before this transaction; a missing object
+        # means the revision is unusable. Fail loudly instead of mirroring a
+        # zero-byte Document that would silently hide the data loss.
         size = await self.content_store.store.get_obj_size(revision.content_path)
+        if size is None:
+            raise NovelInvalidOperationException(
+                "revision content object is missing from the object store",
+                {"revision_id": revision.id, "content_path": revision.content_path},
+            )
         metadata = json.dumps(
             {
                 "object_path": revision.content_path,
@@ -144,6 +164,14 @@ class ChapterDocumentSyncService:
             }
         )
 
+        async def _consume_quota(session: AsyncSession) -> None:
+            # A mirror Document counts against the same quotas as a regular
+            # upload, so route creation through the document service check
+            # instead of bypassing it.
+            from aperag.service.document_service import document_service
+
+            await document_service._check_document_quotas(session, user_id, collection.id, 1)
+
         async def _operation(session: AsyncSession):
             session_ops = AsyncDatabaseOps(session)
             document = await session_ops.upsert_chapter_document(
@@ -154,9 +182,10 @@ class ChapterDocumentSyncService:
                 collection_id=collection.id,
                 document_name=document_name,
                 content_hash=revision.content_hash,
-                size=size or 0,
+                size=size,
                 object_path=revision.content_path,
                 metadata=metadata,
+                on_create=_consume_quota,
             )
             if document is None:
                 # Superseded by a newer revision; nothing to index.
@@ -244,7 +273,7 @@ class ChapterDocumentSyncService:
         if chapter.document_id is None:
             return {"chapter_id": chapter_id, "retriggered": False, "reason": "chapter has no document"}
 
-        collection = await self._resolve_collection(project)
+        collection = await self._resolve_collection(project, user_id)
         index_types = index_types_for_collection(collection.config)
 
         async def _operation(session: AsyncSession):
@@ -254,38 +283,63 @@ class ChapterDocumentSyncService:
         _trigger_index_reconciliation()
         return {"chapter_id": chapter_id, "document_id": chapter.document_id, "retriggered": True}
 
-    async def gc_orphan_contents(self, project_id: Optional[str] = None) -> dict:
+    async def gc_orphan_contents(self, project_id: Optional[str] = None, user_id: Optional[str] = None) -> dict:
         """Delete orphaned body objects left behind by a failed DB transaction.
 
         Objects are content-addressed under ``novel/`` so any object whose path is
         not referenced by a :class:`ChapterRevision` row is unreachable and safe
         to remove. This is the crash-safe backstop for the immediate cleanup done
         by ``ChapterRevisionService.save_revision``.
+
+        The scan can be scoped, from narrowest to widest:
+
+        - ``project_id``: only that project's object prefix;
+        - ``user_id``: every project owned by the user;
+        - neither: the whole ``novel/`` namespace.
+
+        A per-user (or per-project) scan matters on a shared deployment: a full
+        sweep touches every tenant's objects, while a scoped sweep keeps the work
+        bounded and respects a user's request to only clean its own data.
         """
-        referenced = set(await self.db_ops.list_all_revision_content_paths(project_id))
-        prefix = f"{NovelContentStore.PREFIX}/"
-        if project_id:
-            prefix = f"{prefix}{project_id}/"
+        if project_id is not None:
+            scope_project_ids: List[Optional[str]] = [project_id]
+        elif user_id is not None:
+            scope_project_ids = list(await self.db_ops.list_novel_project_ids_by_user(user_id))
+        else:
+            scope_project_ids = [None]
 
+        root = f"{NovelContentStore.PREFIX}/"
         store = self.content_store.store
-        paths = await store.list_objects_by_prefix(prefix)
-        orphans = [path for path in paths if path not in referenced]
 
+        scanned = 0
+        referenced_total = 0
+        orphans_total = 0
         deleted = 0
         errors = 0
-        for path in orphans:
-            try:
-                await store.delete(path)
-                deleted += 1
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning("Failed to delete orphan object %s: %s", path, exc)
-                errors += 1
+        for pid in scope_project_ids:
+            referenced = set(await self.db_ops.list_all_revision_content_paths(pid))
+            prefix = f"{root}{pid}/" if pid else root
+            paths = await store.list_objects_by_prefix(prefix)
+            orphans = [path for path in paths if path not in referenced]
+            scanned += len(paths)
+            referenced_total += len(referenced)
+            orphans_total += len(orphans)
+
+            for path in orphans:
+                try:
+                    await store.delete(path)
+                    deleted += 1
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.warning("Failed to delete orphan object %s: %s", path, exc)
+                    errors += 1
 
         return {
-            "prefix": prefix,
-            "scanned": len(paths),
-            "referenced": len(referenced),
-            "orphans": len(orphans),
+            "project_id": project_id,
+            "user_id": user_id,
+            "projects_scanned": len(scope_project_ids),
+            "scanned": scanned,
+            "referenced": referenced_total,
+            "orphans": orphans_total,
             "deleted": deleted,
             "errors": errors,
         }
