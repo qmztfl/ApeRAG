@@ -43,6 +43,10 @@ import aperag.db.models  # noqa: F401
 # autogenerate discovers the novel tables as well.
 import aperag.novel.models  # noqa: F401
 
+# Novel knowledge-domain models (M2.2) live in their own module; import it so
+# that Base.metadata contains all nine knowledge tables for autogenerate.
+import aperag.novel.knowledge_models  # noqa: F401
+
 target_metadata = Base.metadata
 
 # other values from the config, defined by the needs of env.py,

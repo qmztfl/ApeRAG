@@ -159,6 +159,11 @@ class NovelChapter(Base):
 
     __tablename__ = "novel_chapter"
     __table_args__ = (
+        # Composite unique key backing the composite foreign keys of the M2.2
+        # knowledge tables (§4.1). Plain unique constraint (not partial): foreign
+        # key targets must be non-partial. ``id`` is already the primary key, so
+        # this is trivially satisfied and safe to add.
+        UniqueConstraint("id", "project_id", name="uq_novel_chapter_id_project"),
         # chapter_number is unique within a project, but only for active
         # (non soft-deleted) chapters, so numbers can be reused after deletion.
         Index(
@@ -215,7 +220,12 @@ class ChapterRevision(Base):
     """
 
     __tablename__ = "chapter_revision"
-    __table_args__ = (UniqueConstraint("chapter_id", "revision_number", name="uq_chapter_revision_chapter_number"),)
+    __table_args__ = (
+        # Composite unique key backing the composite foreign keys of the M2.2
+        # knowledge tables (§4.1): a revision must belong to the declared chapter.
+        UniqueConstraint("id", "chapter_id", name="uq_chapter_revision_id_chapter"),
+        UniqueConstraint("chapter_id", "revision_number", name="uq_chapter_revision_chapter_number"),
+    )
 
     id = Column(String(24), primary_key=True, default=lambda: "cr" + random_id())
     chapter_id = Column(String(24), ForeignKey("novel_chapter.id", ondelete="CASCADE"), nullable=False, index=True)

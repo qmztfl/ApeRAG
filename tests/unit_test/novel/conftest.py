@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from aperag.db.models import Base
+from aperag.novel import knowledge_models as novel_knowledge_models  # noqa: F401  register knowledge tables
 from aperag.novel import models as novel_models  # noqa: F401  register novel tables
 
 NOVEL_TABLES = [
@@ -34,6 +35,16 @@ NOVEL_TABLES = [
     "novel_chapter",
     "chapter_revision",
     "novel_import_job",
+    # Novel knowledge-domain tables (M2.2).
+    "novel_entity",
+    "novel_evidence",
+    "novel_entity_alias",
+    "novel_relationship",
+    "novel_entity_evidence",
+    "novel_entity_alias_evidence",
+    "novel_relationship_evidence",
+    "novel_entity_merge_log",
+    "novel_knowledge_invalidation_job",
     # Core ApeRAG tables the novel services consult for ownership/quotas.
     "collection",
     "document",
