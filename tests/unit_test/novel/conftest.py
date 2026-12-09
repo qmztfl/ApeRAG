@@ -22,6 +22,7 @@ created too.
 """
 
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -59,6 +60,11 @@ async def novel_engine():
         "sqlite+aiosqlite://",
         poolclass=StaticPool,
         connect_args={"check_same_thread": False},
+    )
+    event.listen(
+        engine.sync_engine,
+        "connect",
+        lambda connection, _record: connection.execute("PRAGMA foreign_keys=ON"),
     )
     tables = [Base.metadata.tables[name] for name in NOVEL_TABLES]
     async with engine.begin() as conn:

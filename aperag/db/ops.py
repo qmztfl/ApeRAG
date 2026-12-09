@@ -49,8 +49,17 @@ from aperag.db.repositories.user import AsyncUserRepositoryMixin
 from aperag.novel.repositories import (
     AsyncChapterRevisionRepositoryMixin,
     AsyncNovelChapterRepositoryMixin,
+    AsyncNovelEntityAliasEvidenceRepositoryMixin,
+    AsyncNovelEntityAliasRepositoryMixin,
+    AsyncNovelEntityEvidenceRepositoryMixin,
+    AsyncNovelEntityMergeLogRepositoryMixin,
+    AsyncNovelEntityRepositoryMixin,
+    AsyncNovelEvidenceRepositoryMixin,
     AsyncNovelImportJobRepositoryMixin,
+    AsyncNovelKnowledgeInvalidationJobRepositoryMixin,
     AsyncNovelProjectRepositoryMixin,
+    AsyncNovelRelationshipEvidenceRepositoryMixin,
+    AsyncNovelRelationshipRepositoryMixin,
     AsyncNovelVolumeRepositoryMixin,
 )
 
@@ -93,6 +102,15 @@ class AsyncDatabaseOps(
     AsyncNovelChapterRepositoryMixin,
     AsyncChapterRevisionRepositoryMixin,
     AsyncNovelImportJobRepositoryMixin,
+    AsyncNovelEntityRepositoryMixin,
+    AsyncNovelEntityAliasRepositoryMixin,
+    AsyncNovelRelationshipRepositoryMixin,
+    AsyncNovelEvidenceRepositoryMixin,
+    AsyncNovelEntityEvidenceRepositoryMixin,
+    AsyncNovelEntityAliasEvidenceRepositoryMixin,
+    AsyncNovelRelationshipEvidenceRepositoryMixin,
+    AsyncNovelEntityMergeLogRepositoryMixin,
+    AsyncNovelKnowledgeInvalidationJobRepositoryMixin,
 ):
     pass
 

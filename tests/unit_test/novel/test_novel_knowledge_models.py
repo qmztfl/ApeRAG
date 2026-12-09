@@ -39,6 +39,7 @@ import io
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import CheckConstraint, create_engine
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
@@ -47,6 +48,7 @@ from sqlalchemy.schema import CreateTable
 import aperag
 from aperag.db.models import Base
 from aperag.novel import knowledge_models as km
+from aperag.novel import models as novel_models
 from aperag.utils.utils import utc_now
 
 KNOWLEDGE_TABLE_NAMES = {
@@ -523,6 +525,59 @@ async def _add(session, obj):
     return obj
 
 
+@pytest_asyncio.fixture
+async def knowledge_fk_parents(novel_session):
+    """Seed real parent rows so constraint tests run with SQLite FKs enabled."""
+    novel_session.add(novel_models.NovelProject(id="np1", user_id="user1", title="Test project"))
+    await novel_session.flush()
+
+    novel_session.add_all(
+        [
+            km.NovelEntity(
+                id=entity_id,
+                project_id="np1",
+                entity_type=km.NovelEntityType.CHARACTER,
+                name=entity_id,
+                normalized_name=entity_id,
+            )
+            for entity_id in ("ne1", "ne2", "ne3", "ne4")
+        ]
+    )
+    novel_session.add(
+        novel_models.NovelChapter(
+            id="nc1",
+            project_id="np1",
+            chapter_number=1,
+            title="Test chapter",
+        )
+    )
+    await novel_session.flush()
+
+    novel_session.add(
+        novel_models.ChapterRevision(
+            id="cr1",
+            chapter_id="nc1",
+            revision_number=1,
+            content_hash="a" * 64,
+            source_type=novel_models.RevisionSourceType.MANUAL,
+        )
+    )
+    await novel_session.flush()
+
+    novel_session.add(
+        km.NovelEvidence(
+            id="nev1",
+            project_id="np1",
+            chapter_id="nc1",
+            revision_id="cr1",
+            span_start=0,
+            span_end=1,
+            analysis_source=km.AnalysisSource.HUMAN_MANUAL,
+        )
+    )
+    await novel_session.flush()
+
+
 def _alias(**overrides):
     values = dict(
         project_id="np1",
@@ -553,7 +608,7 @@ def _evidence(**overrides):
     return km.NovelEvidence(**values)
 
 
-async def test_alias_active_duplicate_is_rejected(novel_session):
+async def test_alias_active_duplicate_is_rejected(novel_session, knowledge_fk_parents):
     """6. Two ACTIVE aliases with the same key violate the partial unique index."""
     await _add(novel_session, _alias())
     novel_session.add(_alias())
@@ -562,7 +617,7 @@ async def test_alias_active_duplicate_is_rejected(novel_session):
     await novel_session.rollback()
 
 
-async def test_alias_superseded_allows_new_active(novel_session):
+async def test_alias_superseded_allows_new_active(novel_session, knowledge_fk_parents):
     """6. A SUPERSEDED history row does not block a new ACTIVE row."""
     first = await _add(novel_session, _alias())
     first.state = km.AssertionState.SUPERSEDED
@@ -573,7 +628,7 @@ async def test_alias_superseded_allows_new_active(novel_session):
     assert first.state == km.AssertionState.SUPERSEDED
 
 
-async def test_alias_soft_delete_allows_recreate(novel_session):
+async def test_alias_soft_delete_allows_recreate(novel_session, knowledge_fk_parents):
     """5. After a soft delete the same key can be created again."""
     first = await _add(novel_session, _alias())
     first.gmt_deleted = utc_now()
@@ -583,7 +638,7 @@ async def test_alias_soft_delete_allows_recreate(novel_session):
     assert second.gmt_deleted is None
 
 
-async def test_relationship_assertion_key_is_unique_when_active(novel_session):
+async def test_relationship_assertion_key_is_unique_when_active(novel_session, knowledge_fk_parents):
     """7. The ACTIVE assertion_key is a DB-level idempotency key."""
     await _add(novel_session, _relationship())
     novel_session.add(_relationship(source_entity_id="ne3", target_entity_id="ne4"))
@@ -592,7 +647,7 @@ async def test_relationship_assertion_key_is_unique_when_active(novel_session):
     await novel_session.rollback()
 
 
-async def test_relationship_assertion_key_free_after_supersede(novel_session):
+async def test_relationship_assertion_key_free_after_supersede(novel_session, knowledge_fk_parents):
     """7. A superseded assertion releases the key for a fresh ACTIVE row."""
     first = await _add(novel_session, _relationship())
     first.state = km.AssertionState.SUPERSEDED
@@ -601,7 +656,7 @@ async def test_relationship_assertion_key_free_after_supersede(novel_session):
     await _add(novel_session, _relationship(source_entity_id="ne3", target_entity_id="ne4"))
 
 
-async def test_evidence_document_level_partial_unique(novel_session):
+async def test_evidence_document_level_partial_unique(novel_session, knowledge_fk_parents):
     """8. Document-level evidence is deduplicated by (document_id, type, hash)."""
     await _add(
         novel_session,
@@ -613,7 +668,7 @@ async def test_evidence_document_level_partial_unique(novel_session):
     await novel_session.rollback()
 
 
-async def test_evidence_span_level_partial_unique(novel_session):
+async def test_evidence_span_level_partial_unique(novel_session, knowledge_fk_parents):
     """8. Span-level evidence is deduplicated by (revision, type, span)."""
     await _add(
         novel_session,
@@ -625,7 +680,7 @@ async def test_evidence_span_level_partial_unique(novel_session):
     await novel_session.rollback()
 
 
-async def test_evidence_quote_level_partial_unique(novel_session):
+async def test_evidence_quote_level_partial_unique(novel_session, knowledge_fk_parents):
     """8. Revision+quote-hash evidence is deduplicated by (revision, type, hash)."""
     await _add(
         novel_session,
@@ -637,14 +692,14 @@ async def test_evidence_quote_level_partial_unique(novel_session):
     await novel_session.rollback()
 
 
-async def test_evidence_different_hash_coexists(novel_session):
+async def test_evidence_different_hash_coexists(novel_session, knowledge_fk_parents):
     """8. A different quote_hash is a different evidence row (indexes don't overreach)."""
     await _add(novel_session, _evidence(document_id="doc1", quote_hash="h1" * 32))
     other = await _add(novel_session, _evidence(document_id="doc1", quote_hash="h2" * 32))
     assert other.id is not None
 
 
-async def test_evidence_check_span_order_enforced(novel_session):
+async def test_evidence_check_span_order_enforced(novel_session, knowledge_fk_parents):
     """9. span_end < span_start violates ck_novel_evidence_span."""
     novel_session.add(_evidence(chapter_id="nc1", revision_id="cr1", span_start=10, span_end=3))
     with pytest.raises(IntegrityError, match="ck_novel_evidence_span"):
@@ -652,7 +707,7 @@ async def test_evidence_check_span_order_enforced(novel_session):
     await novel_session.rollback()
 
 
-async def test_evidence_check_span_requires_revision(novel_session):
+async def test_evidence_check_span_requires_revision(novel_session, knowledge_fk_parents):
     """9. A span without a revision violates ck_novel_evidence_span_requires_revision."""
     novel_session.add(_evidence(chapter_id="nc1", document_id="doc1", span_start=1, span_end=2))
     with pytest.raises(IntegrityError, match="ck_novel_evidence_span_requires_revision"):
@@ -660,7 +715,7 @@ async def test_evidence_check_span_requires_revision(novel_session):
     await novel_session.rollback()
 
 
-async def test_evidence_check_requires_traceable_target(novel_session):
+async def test_evidence_check_requires_traceable_target(novel_session, knowledge_fk_parents):
     """9. Evidence with neither chapter nor document violates ck_novel_evidence_target."""
     novel_session.add(_evidence(revision_id="cr1", span_start=1, span_end=2))
     with pytest.raises(IntegrityError, match="ck_novel_evidence_target"):
@@ -668,7 +723,7 @@ async def test_evidence_check_requires_traceable_target(novel_session):
     await novel_session.rollback()
 
 
-async def test_evidence_check_requires_anchor(novel_session):
+async def test_evidence_check_requires_anchor(novel_session, knowledge_fk_parents):
     """9. Evidence with neither span nor quote_hash violates ck_novel_evidence_anchor."""
     novel_session.add(_evidence(document_id="doc1"))
     with pytest.raises(IntegrityError, match="ck_novel_evidence_anchor"):
@@ -676,7 +731,7 @@ async def test_evidence_check_requires_anchor(novel_session):
     await novel_session.rollback()
 
 
-async def test_entity_appearance_pair_check(novel_session):
+async def test_entity_appearance_pair_check(novel_session, knowledge_fk_parents):
     """9. A revision without its chapter violates the appearance-pair CHECK."""
     novel_session.add(
         km.NovelEntity(
@@ -692,7 +747,7 @@ async def test_entity_appearance_pair_check(novel_session):
     await novel_session.rollback()
 
 
-async def test_link_table_duplicate_is_rejected(novel_session):
+async def test_link_table_duplicate_is_rejected(novel_session, knowledge_fk_parents):
     """4. The link-table unique constraint blocks duplicate links."""
     await _add(
         novel_session,
@@ -704,7 +759,7 @@ async def test_link_table_duplicate_is_rejected(novel_session):
     await novel_session.rollback()
 
 
-async def test_invalidation_job_duplicate_active_is_rejected(novel_session):
+async def test_invalidation_job_duplicate_active_is_rejected(novel_session, knowledge_fk_parents):
     """11. The active-only unique index blocks duplicate (chapter, target_revision)."""
     await _add(
         novel_session,
@@ -716,7 +771,7 @@ async def test_invalidation_job_duplicate_active_is_rejected(novel_session):
     await novel_session.rollback()
 
 
-async def test_invalidation_job_done_allows_reenqueue(novel_session):
+async def test_invalidation_job_done_allows_reenqueue(novel_session, knowledge_fk_parents):
     """11. A DONE job leaves the active partial index, so re-enqueue is allowed."""
     job = await _add(
         novel_session,

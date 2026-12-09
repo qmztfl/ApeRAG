@@ -29,15 +29,18 @@ which encapsulates the row lock + append-only insert + compare-and-swap update
 that must happen atomically to keep revision numbers concurrency safe.
 """
 
+import secrets
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aperag.db.models import Document, DocumentStatus
 from aperag.db.repositories.base import AsyncRepositoryProtocol
+from aperag.novel import knowledge_models as knowledge
 from aperag.novel.models import (
     ChapterRevision,
     DocumentSyncStatus,
@@ -857,6 +860,1261 @@ class AsyncChapterRevisionRepositoryMixin(AsyncRepositoryProtocol):
             return RevisionWriteResult(REVISION_WRITE_CREATED, revision)
 
         return await self.execute_with_transaction(_operation)
+
+
+# --------------------------------------------------------------------------- #
+# Novel knowledge repositories (M2.3.1)
+# --------------------------------------------------------------------------- #
+
+
+async def _create_row(repository, row):
+    async def _operation(session: AsyncSession):
+        session.add(row)
+        await session.flush()
+        await session.refresh(row)
+        return row
+
+    return await repository.execute_with_transaction(_operation)
+
+
+async def _get_scoped_row(repository, model, row_id: str, project_id: Optional[str] = None):
+    async def _query(session: AsyncSession):
+        conditions = [model.id == row_id]
+        if project_id is not None:
+            conditions.append(model.project_id == project_id)
+        if hasattr(model, "gmt_deleted"):
+            conditions.append(model.gmt_deleted.is_(None))
+        result = await session.execute(select(model).where(*conditions))
+        return result.scalars().first()
+
+    return await repository._execute_query(_query)
+
+
+async def _update_scoped_row(repository, model, row_id: str, project_id: str, values: Dict[str, object]):
+    protected = {"id", "project_id", "gmt_created", "gmt_updated", "gmt_deleted"}
+    unknown = set(values) - set(model.__table__.columns.keys()) - protected
+    immutable = set(values) & protected
+    if unknown or immutable:
+        raise ValueError(f"Unsupported update fields: {sorted(unknown | immutable)}")
+
+    async def _operation(session: AsyncSession):
+        conditions = [model.id == row_id, model.project_id == project_id]
+        if hasattr(model, "gmt_deleted"):
+            conditions.append(model.gmt_deleted.is_(None))
+        result = await session.execute(select(model).where(*conditions))
+        row = result.scalars().first()
+        if row is None:
+            return None
+        for key, value in values.items():
+            setattr(row, key, value)
+        if hasattr(model, "gmt_updated"):
+            row.gmt_updated = utc_now()
+        await session.flush()
+        await session.refresh(row)
+        return row
+
+    return await repository.execute_with_transaction(_operation)
+
+
+async def _soft_delete_scoped_row(repository, model, row_id: str, project_id: str) -> bool:
+    async def _operation(session: AsyncSession):
+        result = await session.execute(
+            update(model)
+            .where(model.id == row_id, model.project_id == project_id, model.gmt_deleted.is_(None))
+            .values(gmt_deleted=utc_now(), gmt_updated=utc_now())
+        )
+        return (result.rowcount or 0) == 1
+
+    return await repository.execute_with_transaction(_operation)
+
+
+class AsyncNovelEntityRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_novel_entity(self, entity: knowledge.NovelEntity) -> knowledge.NovelEntity:
+        return await _create_row(self, entity)
+
+    async def get_novel_entity(
+        self, entity_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelEntity]:
+        return await _get_scoped_row(self, knowledge.NovelEntity, entity_id, project_id)
+
+    async def get_novel_entity_by_project(self, entity_id: str, project_id: str) -> Optional[knowledge.NovelEntity]:
+        return await self.get_novel_entity(entity_id, project_id)
+
+    async def list_novel_entities(
+        self, project_id: str, *, limit: Optional[int] = None, offset: int = 0
+    ) -> List[knowledge.NovelEntity]:
+        async def _query(session: AsyncSession):
+            stmt = (
+                select(knowledge.NovelEntity)
+                .where(
+                    knowledge.NovelEntity.project_id == project_id,
+                    knowledge.NovelEntity.gmt_deleted.is_(None),
+                )
+                .order_by(knowledge.NovelEntity.gmt_created.asc(), knowledge.NovelEntity.id.asc())
+                .offset(offset)
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_novel_entities_by_type(
+        self, project_id: str, entity_type: knowledge.NovelEntityType
+    ) -> List[knowledge.NovelEntity]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntity)
+                .where(
+                    knowledge.NovelEntity.project_id == project_id,
+                    knowledge.NovelEntity.entity_type == entity_type,
+                    knowledge.NovelEntity.gmt_deleted.is_(None),
+                )
+                .order_by(knowledge.NovelEntity.name.asc(), knowledge.NovelEntity.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_novel_entities_by_normalized_name(
+        self, project_id: str, normalized_name: str
+    ) -> List[knowledge.NovelEntity]:
+        """Return name matches as candidates; this does not imply identity."""
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntity)
+                .where(
+                    knowledge.NovelEntity.project_id == project_id,
+                    knowledge.NovelEntity.normalized_name == normalized_name,
+                    knowledge.NovelEntity.gmt_deleted.is_(None),
+                )
+                .order_by(knowledge.NovelEntity.gmt_created.asc(), knowledge.NovelEntity.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_novel_entities_by_review_status(
+        self, project_id: str, review_status: knowledge.KnowledgeReviewStatus
+    ) -> List[knowledge.NovelEntity]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntity)
+                .where(
+                    knowledge.NovelEntity.project_id == project_id,
+                    knowledge.NovelEntity.review_status == review_status,
+                    knowledge.NovelEntity.gmt_deleted.is_(None),
+                )
+                .order_by(knowledge.NovelEntity.gmt_created.asc(), knowledge.NovelEntity.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def update_novel_entity(
+        self, entity_id: str, project_id: str, values: Dict[str, object]
+    ) -> Optional[knowledge.NovelEntity]:
+        return await _update_scoped_row(self, knowledge.NovelEntity, entity_id, project_id, values)
+
+    async def soft_delete_novel_entity(self, entity_id: str, project_id: str) -> bool:
+        return await _soft_delete_scoped_row(self, knowledge.NovelEntity, entity_id, project_id)
+
+
+class AsyncNovelEntityAliasRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_novel_entity_alias(self, alias: knowledge.NovelEntityAlias) -> knowledge.NovelEntityAlias:
+        return await _create_row(self, alias)
+
+    async def get_novel_entity_alias(
+        self, alias_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelEntityAlias]:
+        return await _get_scoped_row(self, knowledge.NovelEntityAlias, alias_id, project_id)
+
+    async def list_novel_entity_aliases(
+        self,
+        project_id: str,
+        *,
+        entity_id: Optional[str] = None,
+        state: Optional[knowledge.AssertionState] = None,
+        include_deleted: bool = False,
+    ) -> List[knowledge.NovelEntityAlias]:
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelEntityAlias.project_id == project_id]
+            if entity_id is not None:
+                conditions.append(knowledge.NovelEntityAlias.entity_id == entity_id)
+            if state is not None:
+                conditions.append(knowledge.NovelEntityAlias.state == state)
+            if not include_deleted:
+                conditions.append(knowledge.NovelEntityAlias.gmt_deleted.is_(None))
+            result = await session.execute(
+                select(knowledge.NovelEntityAlias)
+                .where(*conditions)
+                .order_by(knowledge.NovelEntityAlias.gmt_created.asc(), knowledge.NovelEntityAlias.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def find_active_aliases_by_normalized_name(
+        self, project_id: str, normalized_alias: str
+    ) -> List[knowledge.NovelEntityAlias]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntityAlias)
+                .where(
+                    knowledge.NovelEntityAlias.project_id == project_id,
+                    knowledge.NovelEntityAlias.normalized_alias == normalized_alias,
+                    knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+                    knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                )
+                .order_by(knowledge.NovelEntityAlias.gmt_created.asc(), knowledge.NovelEntityAlias.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def update_novel_entity_alias(
+        self, alias_id: str, project_id: str, values: Dict[str, object]
+    ) -> Optional[knowledge.NovelEntityAlias]:
+        return await _update_scoped_row(self, knowledge.NovelEntityAlias, alias_id, project_id, values)
+
+    async def supersede_novel_entity_alias(
+        self,
+        alias_id: str,
+        project_id: str,
+        superseded_by_alias_id: str,
+        *,
+        narrative_to_chapter_id: Optional[str] = None,
+        narrative_to_revision_id: Optional[str] = None,
+    ) -> Optional[knowledge.NovelEntityAlias]:
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntityAlias).where(
+                    knowledge.NovelEntityAlias.id == alias_id,
+                    knowledge.NovelEntityAlias.project_id == project_id,
+                    knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                )
+            )
+            alias = result.scalars().first()
+            if alias is None:
+                return None
+            if (
+                alias.state == knowledge.AssertionState.SUPERSEDED
+                and alias.superseded_by_alias_id == superseded_by_alias_id
+            ):
+                return alias
+            if alias.state != knowledge.AssertionState.ACTIVE:
+                return None
+            alias.state = knowledge.AssertionState.SUPERSEDED
+            alias.superseded_by_alias_id = superseded_by_alias_id
+            alias.narrative_to_chapter_id = narrative_to_chapter_id
+            alias.narrative_to_revision_id = narrative_to_revision_id
+            alias.gmt_updated = utc_now()
+            await session.flush()
+            await session.refresh(alias)
+            return alias
+
+        return await self.execute_with_transaction(_operation)
+
+    async def soft_delete_novel_entity_alias(self, alias_id: str, project_id: str) -> bool:
+        return await _soft_delete_scoped_row(self, knowledge.NovelEntityAlias, alias_id, project_id)
+
+
+class AsyncNovelRelationshipRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_novel_relationship(self, relationship: knowledge.NovelRelationship) -> knowledge.NovelRelationship:
+        return await _create_row(self, relationship)
+
+    async def get_novel_relationship(
+        self, relationship_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelRelationship]:
+        return await _get_scoped_row(self, knowledge.NovelRelationship, relationship_id, project_id)
+
+    async def list_novel_relationships(
+        self,
+        project_id: str,
+        *,
+        state: Optional[knowledge.AssertionState] = None,
+        include_deleted: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[knowledge.NovelRelationship]:
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelRelationship.project_id == project_id]
+            if state is not None:
+                conditions.append(knowledge.NovelRelationship.state == state)
+            if not include_deleted:
+                conditions.append(knowledge.NovelRelationship.gmt_deleted.is_(None))
+            stmt = (
+                select(knowledge.NovelRelationship)
+                .where(*conditions)
+                .order_by(knowledge.NovelRelationship.gmt_created.asc(), knowledge.NovelRelationship.id.asc())
+                .offset(offset)
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_relationships_by_entity(
+        self,
+        project_id: str,
+        entity_id: str,
+        *,
+        active_only: bool = False,
+        include_deleted: bool = False,
+    ) -> List[knowledge.NovelRelationship]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelRelationship.project_id == project_id,
+                or_(
+                    knowledge.NovelRelationship.source_entity_id == entity_id,
+                    knowledge.NovelRelationship.target_entity_id == entity_id,
+                ),
+            ]
+            if active_only:
+                conditions.append(knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE)
+            if not include_deleted:
+                conditions.append(knowledge.NovelRelationship.gmt_deleted.is_(None))
+            result = await session.execute(
+                select(knowledge.NovelRelationship)
+                .where(*conditions)
+                .order_by(knowledge.NovelRelationship.gmt_created.asc(), knowledge.NovelRelationship.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def get_active_relationship_by_assertion_key(
+        self, project_id: str, assertion_key: str
+    ) -> Optional[knowledge.NovelRelationship]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelRelationship).where(
+                    knowledge.NovelRelationship.project_id == project_id,
+                    knowledge.NovelRelationship.assertion_key == assertion_key,
+                    knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                    knowledge.NovelRelationship.gmt_deleted.is_(None),
+                )
+            )
+            return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def update_novel_relationship(
+        self, relationship_id: str, project_id: str, values: Dict[str, object]
+    ) -> Optional[knowledge.NovelRelationship]:
+        return await _update_scoped_row(self, knowledge.NovelRelationship, relationship_id, project_id, values)
+
+    async def supersede_novel_relationship(
+        self,
+        relationship_id: str,
+        project_id: str,
+        superseded_by_relationship_id: str,
+        *,
+        narrative_to_chapter_id: Optional[str] = None,
+        narrative_to_revision_id: Optional[str] = None,
+    ) -> Optional[knowledge.NovelRelationship]:
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelRelationship).where(
+                    knowledge.NovelRelationship.id == relationship_id,
+                    knowledge.NovelRelationship.project_id == project_id,
+                    knowledge.NovelRelationship.gmt_deleted.is_(None),
+                )
+            )
+            relationship = result.scalars().first()
+            if relationship is None:
+                return None
+            if (
+                relationship.state == knowledge.AssertionState.SUPERSEDED
+                and relationship.superseded_by_relationship_id == superseded_by_relationship_id
+            ):
+                return relationship
+            if relationship.state != knowledge.AssertionState.ACTIVE:
+                return None
+            relationship.state = knowledge.AssertionState.SUPERSEDED
+            relationship.superseded_by_relationship_id = superseded_by_relationship_id
+            relationship.narrative_to_chapter_id = narrative_to_chapter_id
+            relationship.narrative_to_revision_id = narrative_to_revision_id
+            relationship.gmt_updated = utc_now()
+            await session.flush()
+            await session.refresh(relationship)
+            return relationship
+
+        return await self.execute_with_transaction(_operation)
+
+    async def soft_delete_novel_relationship(self, relationship_id: str, project_id: str) -> bool:
+        return await _soft_delete_scoped_row(self, knowledge.NovelRelationship, relationship_id, project_id)
+
+    async def create_relationship_superseding_atomic(
+        self,
+        relationship: knowledge.NovelRelationship,
+        superseded_relationship_id: Optional[str] = None,
+    ) -> Optional[knowledge.NovelRelationship]:
+        """Create a relationship and supersede its predecessor as one transaction.
+
+        The partial unique index is the final idempotency arbiter. A savepoint
+        isolates its IntegrityError so the surrounding PostgreSQL transaction
+        remains usable for the read-back of the winning ACTIVE assertion.
+        """
+
+        async def _operation(session: AsyncSession):
+            existing = (
+                (
+                    await session.execute(
+                        select(knowledge.NovelRelationship).where(
+                            knowledge.NovelRelationship.project_id == relationship.project_id,
+                            knowledge.NovelRelationship.assertion_key == relationship.assertion_key,
+                            knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                            knowledge.NovelRelationship.gmt_deleted.is_(None),
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if existing is not None:
+                return existing
+
+            old = None
+            if superseded_relationship_id is not None:
+                old = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelRelationship)
+                            .where(
+                                knowledge.NovelRelationship.id == superseded_relationship_id,
+                                knowledge.NovelRelationship.project_id == relationship.project_id,
+                                knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                                knowledge.NovelRelationship.gmt_deleted.is_(None),
+                            )
+                            .with_for_update()
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if old is None:
+                    # A concurrent writer may have superseded the predecessor
+                    # while this transaction waited for its row lock.
+                    return (
+                        (
+                            await session.execute(
+                                select(knowledge.NovelRelationship).where(
+                                    knowledge.NovelRelationship.project_id == relationship.project_id,
+                                    knowledge.NovelRelationship.assertion_key == relationship.assertion_key,
+                                    knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                                    knowledge.NovelRelationship.gmt_deleted.is_(None),
+                                )
+                            )
+                        )
+                        .scalars()
+                        .first()
+                    )
+
+            relationship.state = knowledge.AssertionState.ACTIVE
+            relationship.gmt_deleted = None
+            try:
+                async with session.begin_nested():
+                    session.add(relationship)
+                    await session.flush()
+                    if old is not None:
+                        old.state = knowledge.AssertionState.SUPERSEDED
+                        old.superseded_by_relationship_id = relationship.id
+                        old.narrative_to_chapter_id = relationship.narrative_from_chapter_id
+                        old.narrative_to_revision_id = relationship.narrative_from_revision_id
+                        old.gmt_updated = utc_now()
+                        await session.flush()
+            except IntegrityError:
+                existing = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelRelationship).where(
+                                knowledge.NovelRelationship.project_id == relationship.project_id,
+                                knowledge.NovelRelationship.assertion_key == relationship.assertion_key,
+                                knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                                knowledge.NovelRelationship.gmt_deleted.is_(None),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing is not None:
+                    return existing
+                raise
+            await session.refresh(relationship)
+            return relationship
+
+        return await self.execute_with_transaction(_operation)
+
+
+class AsyncNovelEvidenceRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_novel_evidence(self, evidence: knowledge.NovelEvidence) -> knowledge.NovelEvidence:
+        return await _create_row(self, evidence)
+
+    async def get_novel_evidence(
+        self, evidence_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelEvidence]:
+        return await _get_scoped_row(self, knowledge.NovelEvidence, evidence_id, project_id)
+
+    async def list_novel_evidence(
+        self,
+        project_id: str,
+        *,
+        validity_status: Optional[knowledge.EvidenceValidityStatus] = None,
+        include_deleted: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[knowledge.NovelEvidence]:
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelEvidence.project_id == project_id]
+            if validity_status is not None:
+                conditions.append(knowledge.NovelEvidence.validity_status == validity_status)
+            if not include_deleted:
+                conditions.append(knowledge.NovelEvidence.gmt_deleted.is_(None))
+            stmt = (
+                select(knowledge.NovelEvidence)
+                .where(*conditions)
+                .order_by(knowledge.NovelEvidence.gmt_created.asc(), knowledge.NovelEvidence.id.asc())
+                .offset(offset)
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_evidence_by_revision(
+        self, project_id: str, revision_id: str, *, include_deleted: bool = False
+    ) -> List[knowledge.NovelEvidence]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelEvidence.project_id == project_id,
+                knowledge.NovelEvidence.revision_id == revision_id,
+            ]
+            if not include_deleted:
+                conditions.append(knowledge.NovelEvidence.gmt_deleted.is_(None))
+            result = await session.execute(
+                select(knowledge.NovelEvidence)
+                .where(*conditions)
+                .order_by(knowledge.NovelEvidence.gmt_created.asc(), knowledge.NovelEvidence.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_evidence_by_chapter(
+        self, project_id: str, chapter_id: str, *, include_deleted: bool = False
+    ) -> List[knowledge.NovelEvidence]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelEvidence.project_id == project_id,
+                knowledge.NovelEvidence.chapter_id == chapter_id,
+            ]
+            if not include_deleted:
+                conditions.append(knowledge.NovelEvidence.gmt_deleted.is_(None))
+            result = await session.execute(
+                select(knowledge.NovelEvidence)
+                .where(*conditions)
+                .order_by(knowledge.NovelEvidence.gmt_created.asc(), knowledge.NovelEvidence.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_evidence_by_document(
+        self, project_id: str, document_id: str, *, include_deleted: bool = False
+    ) -> List[knowledge.NovelEvidence]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelEvidence.project_id == project_id,
+                knowledge.NovelEvidence.document_id == document_id,
+            ]
+            if not include_deleted:
+                conditions.append(knowledge.NovelEvidence.gmt_deleted.is_(None))
+            result = await session.execute(
+                select(knowledge.NovelEvidence)
+                .where(*conditions)
+                .order_by(knowledge.NovelEvidence.gmt_created.asc(), knowledge.NovelEvidence.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def update_novel_evidence(
+        self, evidence_id: str, project_id: str, values: Dict[str, object]
+    ) -> Optional[knowledge.NovelEvidence]:
+        return await _update_scoped_row(self, knowledge.NovelEvidence, evidence_id, project_id, values)
+
+    async def mark_evidence_stale(
+        self, evidence_id: str, project_id: str, reason: str, at: Optional[datetime] = None
+    ) -> bool:
+        now = at or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelEvidence)
+                .where(
+                    knowledge.NovelEvidence.id == evidence_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+                )
+                .values(
+                    validity_status=knowledge.EvidenceValidityStatus.STALE,
+                    stale_reason=reason,
+                    stale_at=now,
+                    gmt_updated=now,
+                )
+            )
+            if (result.rowcount or 0) == 1:
+                return True
+            status = await session.scalar(
+                select(knowledge.NovelEvidence.validity_status).where(
+                    knowledge.NovelEvidence.id == evidence_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                )
+            )
+            return status == knowledge.EvidenceValidityStatus.STALE
+
+        return await self.execute_with_transaction(_operation)
+
+    async def invalidate_evidence(
+        self,
+        evidence_id: str,
+        project_id: str,
+        reason: str,
+        invalidated_by: Optional[str] = None,
+        at: Optional[datetime] = None,
+    ) -> bool:
+        now = at or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelEvidence)
+                .where(
+                    knowledge.NovelEvidence.id == evidence_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status != knowledge.EvidenceValidityStatus.INVALIDATED,
+                )
+                .values(
+                    validity_status=knowledge.EvidenceValidityStatus.INVALIDATED,
+                    stale_reason=None,
+                    stale_at=None,
+                    invalidated_reason=reason,
+                    invalidated_at=now,
+                    invalidated_by=invalidated_by,
+                    gmt_updated=now,
+                )
+            )
+            if (result.rowcount or 0) == 1:
+                return True
+            status = await session.scalar(
+                select(knowledge.NovelEvidence.validity_status).where(
+                    knowledge.NovelEvidence.id == evidence_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                )
+            )
+            return status == knowledge.EvidenceValidityStatus.INVALIDATED
+
+        return await self.execute_with_transaction(_operation)
+
+    async def restore_evidence_validity(self, evidence_id: str, project_id: str) -> bool:
+        now = utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelEvidence)
+                .where(
+                    knowledge.NovelEvidence.id == evidence_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status != knowledge.EvidenceValidityStatus.VALID,
+                )
+                .values(
+                    validity_status=knowledge.EvidenceValidityStatus.VALID,
+                    stale_reason=None,
+                    stale_at=None,
+                    invalidated_reason=None,
+                    invalidated_at=None,
+                    invalidated_by=None,
+                    gmt_updated=now,
+                )
+            )
+            if (result.rowcount or 0) == 1:
+                return True
+            status = await session.scalar(
+                select(knowledge.NovelEvidence.validity_status).where(
+                    knowledge.NovelEvidence.id == evidence_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                )
+            )
+            return status == knowledge.EvidenceValidityStatus.VALID
+
+        return await self.execute_with_transaction(_operation)
+
+    async def soft_delete_novel_evidence(self, evidence_id: str, project_id: str) -> bool:
+        return await _soft_delete_scoped_row(self, knowledge.NovelEvidence, evidence_id, project_id)
+
+
+class _AsyncEvidenceLinkRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_link(self, link):
+        specs = {
+            knowledge.NovelEntityEvidence: (knowledge.NovelEntity, "entity_id"),
+            knowledge.NovelEntityAliasEvidence: (knowledge.NovelEntityAlias, "alias_id"),
+            knowledge.NovelRelationshipEvidence: (knowledge.NovelRelationship, "relationship_id"),
+        }
+        spec = specs.get(type(link))
+        if spec is None:
+            raise TypeError(f"Unsupported evidence link model: {type(link).__name__}")
+        target_model, target_column = spec
+        model = type(link)
+        target_id = getattr(link, target_column)
+        if link.link_type is None:
+            link.link_type = knowledge.EvidenceLinkType.SUPPORTS
+
+        async def _operation(session: AsyncSession):
+            target_project = await session.scalar(
+                select(target_model.project_id).where(
+                    target_model.id == target_id,
+                    target_model.project_id == link.project_id,
+                )
+            )
+            evidence_project = await session.scalar(
+                select(knowledge.NovelEvidence.project_id).where(
+                    knowledge.NovelEvidence.id == link.evidence_id,
+                    knowledge.NovelEvidence.project_id == link.project_id,
+                )
+            )
+            if target_project != link.project_id or evidence_project != link.project_id:
+                return None
+
+            try:
+                async with session.begin_nested():
+                    session.add(link)
+                    await session.flush()
+            except IntegrityError:
+                duplicate = (
+                    (
+                        await session.execute(
+                            select(model).where(
+                                model.project_id == link.project_id,
+                                getattr(model, target_column) == target_id,
+                                model.evidence_id == link.evidence_id,
+                                model.link_type == link.link_type,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if duplicate is not None:
+                    return duplicate
+                raise
+            await session.refresh(link)
+            return link
+
+        return await self.execute_with_transaction(_operation)
+
+    async def get_link(self, link_id: str, project_id: str):
+        async def _query(session: AsyncSession):
+            for model in (
+                knowledge.NovelEntityEvidence,
+                knowledge.NovelEntityAliasEvidence,
+                knowledge.NovelRelationshipEvidence,
+            ):
+                result = await session.execute(select(model).where(model.id == link_id, model.project_id == project_id))
+                row = result.scalars().first()
+                if row is not None:
+                    return row
+            return None
+
+        return await self._execute_query(_query)
+
+    async def list_links_by_evidence(self, evidence_id: str, project_id: str):
+        async def _query(session: AsyncSession):
+            rows = []
+            for model in (
+                knowledge.NovelEntityEvidence,
+                knowledge.NovelEntityAliasEvidence,
+                knowledge.NovelRelationshipEvidence,
+            ):
+                result = await session.execute(
+                    select(model)
+                    .where(model.evidence_id == evidence_id, model.project_id == project_id)
+                    .order_by(model.gmt_created.asc(), model.id.asc())
+                )
+                rows.extend(result.scalars().all())
+            return rows
+
+        return await self._execute_query(_query)
+
+    async def list_links_by_target(self, target_id: str, project_id: str):
+        async def _query(session: AsyncSession):
+            rows = []
+            specs = (
+                (knowledge.NovelEntityEvidence, "entity_id"),
+                (knowledge.NovelEntityAliasEvidence, "alias_id"),
+                (knowledge.NovelRelationshipEvidence, "relationship_id"),
+            )
+            for model, target_column in specs:
+                result = await session.execute(
+                    select(model)
+                    .where(getattr(model, target_column) == target_id, model.project_id == project_id)
+                    .order_by(model.gmt_created.asc(), model.id.asc())
+                )
+                rows.extend(result.scalars().all())
+            return rows
+
+        return await self._execute_query(_query)
+
+    async def delete_link(self, link_id: str, project_id: str) -> bool:
+        """Remove only the association row; the evidence and knowledge remain."""
+
+        async def _operation(session: AsyncSession):
+            link = None
+            for model in (
+                knowledge.NovelEntityEvidence,
+                knowledge.NovelEntityAliasEvidence,
+                knowledge.NovelRelationshipEvidence,
+            ):
+                link = (
+                    (await session.execute(select(model).where(model.id == link_id, model.project_id == project_id)))
+                    .scalars()
+                    .first()
+                )
+                if link is not None:
+                    break
+            if link is None:
+                return False
+            await session.delete(link)
+            await session.flush()
+            return True
+
+        return await self.execute_with_transaction(_operation)
+
+
+class AsyncNovelEntityEvidenceRepositoryMixin(_AsyncEvidenceLinkRepositoryMixin):
+    pass
+
+
+class AsyncNovelEntityAliasEvidenceRepositoryMixin(_AsyncEvidenceLinkRepositoryMixin):
+    pass
+
+
+class AsyncNovelRelationshipEvidenceRepositoryMixin(_AsyncEvidenceLinkRepositoryMixin):
+    pass
+
+
+class AsyncNovelEntityMergeLogRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_novel_entity_merge_log(
+        self, merge_log: knowledge.NovelEntityMergeLog
+    ) -> knowledge.NovelEntityMergeLog:
+        return await _create_row(self, merge_log)
+
+    async def get_novel_entity_merge_log(
+        self, merge_log_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelEntityMergeLog]:
+        return await _get_scoped_row(self, knowledge.NovelEntityMergeLog, merge_log_id, project_id)
+
+    async def list_merge_logs_by_project(
+        self, project_id: str, *, limit: Optional[int] = None, offset: int = 0
+    ) -> List[knowledge.NovelEntityMergeLog]:
+        async def _query(session: AsyncSession):
+            stmt = (
+                select(knowledge.NovelEntityMergeLog)
+                .where(knowledge.NovelEntityMergeLog.project_id == project_id)
+                .order_by(knowledge.NovelEntityMergeLog.gmt_created.asc(), knowledge.NovelEntityMergeLog.id.asc())
+                .offset(offset)
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_merge_logs_by_source(
+        self, project_id: str, source_entity_id: str
+    ) -> List[knowledge.NovelEntityMergeLog]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntityMergeLog)
+                .where(
+                    knowledge.NovelEntityMergeLog.project_id == project_id,
+                    knowledge.NovelEntityMergeLog.source_entity_id == source_entity_id,
+                )
+                .order_by(knowledge.NovelEntityMergeLog.gmt_created.asc(), knowledge.NovelEntityMergeLog.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_merge_logs_by_target(
+        self, project_id: str, target_entity_id: str
+    ) -> List[knowledge.NovelEntityMergeLog]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntityMergeLog)
+                .where(
+                    knowledge.NovelEntityMergeLog.project_id == project_id,
+                    knowledge.NovelEntityMergeLog.target_entity_id == target_entity_id,
+                )
+                .order_by(knowledge.NovelEntityMergeLog.gmt_created.asc(), knowledge.NovelEntityMergeLog.id.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+
+class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol):
+    async def create_invalidation_job(
+        self, job: knowledge.NovelKnowledgeInvalidationJob
+    ) -> knowledge.NovelKnowledgeInvalidationJob:
+        return await _create_row(self, job)
+
+    async def get_invalidation_job(
+        self, job_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelKnowledgeInvalidationJob]:
+        return await _get_scoped_row(self, knowledge.NovelKnowledgeInvalidationJob, job_id, project_id)
+
+    async def list_pending_invalidation_jobs(
+        self, *, limit: int = 100
+    ) -> List[knowledge.NovelKnowledgeInvalidationJob]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.PENDING)
+                .order_by(
+                    knowledge.NovelKnowledgeInvalidationJob.gmt_created.asc(),
+                    knowledge.NovelKnowledgeInvalidationJob.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_retryable_invalidation_jobs(
+        self, *, now: Optional[datetime] = None, limit: int = 100
+    ) -> List[knowledge.NovelKnowledgeInvalidationJob]:
+        now = now or utc_now()
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.status.in_(
+                        [knowledge.InvalidationJobStatus.PENDING, knowledge.InvalidationJobStatus.FAILED]
+                    ),
+                    knowledge.NovelKnowledgeInvalidationJob.attempt_count
+                    < knowledge.NovelKnowledgeInvalidationJob.max_attempts,
+                    or_(
+                        knowledge.NovelKnowledgeInvalidationJob.next_retry_at.is_(None),
+                        knowledge.NovelKnowledgeInvalidationJob.next_retry_at <= now,
+                    ),
+                )
+                .order_by(
+                    knowledge.NovelKnowledgeInvalidationJob.gmt_created.asc(),
+                    knowledge.NovelKnowledgeInvalidationJob.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_expired_running_invalidation_jobs(
+        self, *, now: Optional[datetime] = None, limit: int = 100
+    ) -> List[knowledge.NovelKnowledgeInvalidationJob]:
+        now = now or utc_now()
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_expires_at <= now,
+                )
+                .order_by(
+                    knowledge.NovelKnowledgeInvalidationJob.lease_expires_at.asc(),
+                    knowledge.NovelKnowledgeInvalidationJob.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def enqueue_invalidation_job_atomic(
+        self,
+        project_id: str,
+        chapter_id: str,
+        target_revision_id: str,
+        base_revision_id: Optional[str],
+    ) -> knowledge.NovelKnowledgeInvalidationJob:
+        """Idempotently enqueue in the caller's transaction when a session is injected."""
+
+        async def _operation(session: AsyncSession):
+            active_statuses = [
+                knowledge.InvalidationJobStatus.PENDING,
+                knowledge.InvalidationJobStatus.RUNNING,
+                knowledge.InvalidationJobStatus.FAILED,
+            ]
+            existing = (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeInvalidationJob).where(
+                            knowledge.NovelKnowledgeInvalidationJob.project_id == project_id,
+                            knowledge.NovelKnowledgeInvalidationJob.chapter_id == chapter_id,
+                            knowledge.NovelKnowledgeInvalidationJob.target_revision_id == target_revision_id,
+                            knowledge.NovelKnowledgeInvalidationJob.status.in_(active_statuses),
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if existing is not None:
+                return existing
+
+            job = knowledge.NovelKnowledgeInvalidationJob(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                target_revision_id=target_revision_id,
+                base_revision_id=base_revision_id,
+                status=knowledge.InvalidationJobStatus.PENDING,
+            )
+            try:
+                async with session.begin_nested():
+                    session.add(job)
+                    await session.flush()
+            except IntegrityError:
+                existing = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelKnowledgeInvalidationJob).where(
+                                knowledge.NovelKnowledgeInvalidationJob.project_id == project_id,
+                                knowledge.NovelKnowledgeInvalidationJob.chapter_id == chapter_id,
+                                knowledge.NovelKnowledgeInvalidationJob.target_revision_id == target_revision_id,
+                                knowledge.NovelKnowledgeInvalidationJob.status.in_(active_statuses),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing is not None:
+                    return existing
+                raise
+            await session.refresh(job)
+            return job
+
+        return await self.execute_with_transaction(_operation)
+
+    async def claim_invalidation_job(
+        self,
+        job_id: str,
+        *,
+        lease_seconds: int = 300,
+        now: Optional[datetime] = None,
+    ) -> Optional[knowledge.NovelKnowledgeInvalidationJob]:
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = now or utc_now()
+        token = secrets.token_hex(16)
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status.in_(
+                        [knowledge.InvalidationJobStatus.PENDING, knowledge.InvalidationJobStatus.FAILED]
+                    ),
+                    knowledge.NovelKnowledgeInvalidationJob.attempt_count
+                    < knowledge.NovelKnowledgeInvalidationJob.max_attempts,
+                    or_(
+                        knowledge.NovelKnowledgeInvalidationJob.next_retry_at.is_(None),
+                        knowledge.NovelKnowledgeInvalidationJob.next_retry_at <= now,
+                    ),
+                )
+                .values(
+                    status=knowledge.InvalidationJobStatus.RUNNING,
+                    attempt_count=knowledge.NovelKnowledgeInvalidationJob.attempt_count + 1,
+                    started_at=now,
+                    lease_token=token,
+                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session="fetch")
+            )
+            if (result.rowcount or 0) != 1:
+                return None
+            return (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeInvalidationJob)
+                        .where(knowledge.NovelKnowledgeInvalidationJob.id == job_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+
+        return await self.execute_with_transaction(_operation)
+
+    async def complete_invalidation_job(self, job_id: str, lease_token: str, *, now: Optional[datetime] = None) -> bool:
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_token == lease_token,
+                )
+                .values(
+                    status=knowledge.InvalidationJobStatus.DONE,
+                    finished_at=now,
+                    last_error=None,
+                    next_retry_at=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    gmt_updated=now,
+                )
+            )
+            return (result.rowcount or 0) == 1
+
+        return await self.execute_with_transaction(_operation)
+
+    async def fail_invalidation_job(
+        self,
+        job_id: str,
+        lease_token: str,
+        error: str,
+        *,
+        next_retry_at: Optional[datetime] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        now = now or utc_now()
+        terminal = (
+            knowledge.NovelKnowledgeInvalidationJob.attempt_count
+            >= knowledge.NovelKnowledgeInvalidationJob.max_attempts
+        )
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_token == lease_token,
+                )
+                .values(
+                    status=case(
+                        (terminal, knowledge.InvalidationJobStatus.FAILED.value),
+                        else_=knowledge.InvalidationJobStatus.PENDING.value,
+                    ),
+                    last_error=error,
+                    next_retry_at=next_retry_at,
+                    finished_at=case((terminal, now), else_=None),
+                    lease_token=None,
+                    lease_expires_at=None,
+                    gmt_updated=now,
+                )
+            )
+            return (result.rowcount or 0) == 1
+
+        return await self.execute_with_transaction(_operation)
+
+    async def reclaim_expired_invalidation_jobs(
+        self, *, now: Optional[datetime] = None, limit: int = 100
+    ) -> List[knowledge.NovelKnowledgeInvalidationJob]:
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            candidates = (
+                await session.execute(
+                    select(
+                        knowledge.NovelKnowledgeInvalidationJob.id,
+                        knowledge.NovelKnowledgeInvalidationJob.attempt_count,
+                        knowledge.NovelKnowledgeInvalidationJob.max_attempts,
+                    )
+                    .where(
+                        knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                        knowledge.NovelKnowledgeInvalidationJob.lease_expires_at <= now,
+                    )
+                    .order_by(knowledge.NovelKnowledgeInvalidationJob.lease_expires_at.asc())
+                    .limit(limit)
+                )
+            ).all()
+
+            reclaimed_ids = []
+            for job_id, attempts, max_attempts in candidates:
+                next_status = (
+                    knowledge.InvalidationJobStatus.FAILED
+                    if attempts >= max_attempts
+                    else knowledge.InvalidationJobStatus.PENDING
+                )
+                result = await session.execute(
+                    update(knowledge.NovelKnowledgeInvalidationJob)
+                    .where(
+                        knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                        knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                        knowledge.NovelKnowledgeInvalidationJob.lease_expires_at <= now,
+                    )
+                    .values(
+                        status=next_status,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        next_retry_at=None,
+                        finished_at=now if next_status == knowledge.InvalidationJobStatus.FAILED else None,
+                        gmt_updated=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if (result.rowcount or 0) == 1:
+                    reclaimed_ids.append(job_id)
+
+            if not reclaimed_ids:
+                return []
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(knowledge.NovelKnowledgeInvalidationJob.id.in_(reclaimed_ids))
+                .order_by(knowledge.NovelKnowledgeInvalidationJob.gmt_created.asc())
+                .execution_options(populate_existing=True)
+            )
+            return list(result.scalars().all())
+
+        return await self.execute_with_transaction(_operation)
+
+    async def list_superseded_revision_ids(self, chapter_id: str, target_revision_number: int) -> List[str]:
+        """List chapter revisions replaced by the target revision, by number not ID order."""
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(ChapterRevision.id)
+                .where(
+                    ChapterRevision.chapter_id == chapter_id,
+                    ChapterRevision.revision_number < target_revision_number,
+                )
+                .order_by(ChapterRevision.revision_number.asc())
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
 
 
 class AsyncNovelImportJobRepositoryMixin(AsyncRepositoryProtocol):
