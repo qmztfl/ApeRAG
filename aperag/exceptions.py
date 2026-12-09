@@ -100,6 +100,10 @@ class ErrorCode(Enum):
     NOVEL_CONCURRENT_MODIFICATION = ("NOVEL_CONCURRENT_MODIFICATION", 2208, HTTPStatus.CONFLICT)
     NOVEL_INVALID_OPERATION = ("NOVEL_INVALID_OPERATION", 2209, HTTPStatus.BAD_REQUEST)
     NOVEL_COLLECTION_ALREADY_LINKED = ("NOVEL_COLLECTION_ALREADY_LINKED", 2210, HTTPStatus.CONFLICT)
+    NOVEL_ENTITY_NOT_FOUND = ("NOVEL_ENTITY_NOT_FOUND", 2211, HTTPStatus.NOT_FOUND)
+    NOVEL_ENTITY_ALIAS_NOT_FOUND = ("NOVEL_ENTITY_ALIAS_NOT_FOUND", 2212, HTTPStatus.NOT_FOUND)
+    NOVEL_RELATIONSHIP_NOT_FOUND = ("NOVEL_RELATIONSHIP_NOT_FOUND", 2213, HTTPStatus.NOT_FOUND)
+    NOVEL_ENTITY_ALIAS_CONFLICT = ("NOVEL_ENTITY_ALIAS_CONFLICT", 2214, HTTPStatus.CONFLICT)
 
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
@@ -421,6 +425,48 @@ class NovelCollectionAlreadyLinkedException(BusinessException):
             ErrorCode.NOVEL_COLLECTION_ALREADY_LINKED,
             f"Collection {collection_id} is already linked to a novel project",
             {"collection_id": collection_id},
+        )
+
+
+class NovelEntityNotFoundException(BusinessException):
+    """Novel knowledge entity not found (or not owned by the current user)."""
+
+    def __init__(self, entity_id: str = None):
+        message = "Novel entity not found"
+        if entity_id:
+            message += f": {entity_id}"
+        super().__init__(ErrorCode.NOVEL_ENTITY_NOT_FOUND, message, {"entity_id": entity_id})
+
+
+class NovelEntityAliasNotFoundException(BusinessException):
+    """Novel entity alias not found (or not owned by the current user)."""
+
+    def __init__(self, alias_id: str = None):
+        message = "Novel entity alias not found"
+        if alias_id:
+            message += f": {alias_id}"
+        super().__init__(ErrorCode.NOVEL_ENTITY_ALIAS_NOT_FOUND, message, {"alias_id": alias_id})
+
+
+class NovelRelationshipNotFoundException(BusinessException):
+    """Novel relationship assertion not found (or not owned by the current user)."""
+
+    def __init__(self, relationship_id: str = None):
+        message = "Novel relationship not found"
+        if relationship_id:
+            message += f": {relationship_id}"
+        super().__init__(ErrorCode.NOVEL_RELATIONSHIP_NOT_FOUND, message, {"relationship_id": relationship_id})
+
+
+class NovelEntityAliasConflictException(BusinessException):
+    """An ACTIVE alias with the same (entity, normalized alias, type) already exists."""
+
+    def __init__(self, entity_id: str, normalized_alias: str = None):
+        message = f"An active alias '{normalized_alias}' already exists for entity {entity_id}"
+        super().__init__(
+            ErrorCode.NOVEL_ENTITY_ALIAS_CONFLICT,
+            message,
+            {"entity_id": entity_id, "normalized_alias": normalized_alias},
         )
 
 
