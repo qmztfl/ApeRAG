@@ -1352,9 +1352,139 @@ class AsyncNovelRelationshipRepositoryMixin(AsyncRepositoryProtocol):
         return await self.execute_with_transaction(_operation)
 
 
+def _evidence_natural_key_conditions(
+    *,
+    evidence_type,
+    revision_id: Optional[str] = None,
+    document_id: Optional[str] = None,
+    span_start: Optional[int] = None,
+    span_end: Optional[int] = None,
+    quote_hash: Optional[str] = None,
+):
+    """Build the WHERE fragment of one Evidence natural key (§3.4).
+
+    The three partial unique indexes are mutually exclusive, so the natural key
+    is fully determined by the (revision/span) shape of the row:
+
+    - revision + span  -> ``(revision_id, evidence_type, span_start, span_end)``;
+    - revision, no span-> ``(revision_id, evidence_type, quote_hash)``;
+    - document only    -> ``(document_id, evidence_type, quote_hash)``.
+    """
+    conditions = [knowledge.NovelEvidence.evidence_type == evidence_type]
+    if revision_id is not None and span_start is not None:
+        conditions += [
+            knowledge.NovelEvidence.revision_id == revision_id,
+            knowledge.NovelEvidence.span_start == span_start,
+            knowledge.NovelEvidence.span_end == span_end,
+        ]
+    elif revision_id is not None:
+        conditions += [
+            knowledge.NovelEvidence.revision_id == revision_id,
+            knowledge.NovelEvidence.span_start.is_(None),
+            knowledge.NovelEvidence.quote_hash == quote_hash,
+        ]
+    else:
+        conditions += [
+            knowledge.NovelEvidence.revision_id.is_(None),
+            knowledge.NovelEvidence.document_id == document_id,
+            knowledge.NovelEvidence.quote_hash == quote_hash,
+        ]
+    return conditions
+
+
 class AsyncNovelEvidenceRepositoryMixin(AsyncRepositoryProtocol):
     async def create_novel_evidence(self, evidence: knowledge.NovelEvidence) -> knowledge.NovelEvidence:
         return await _create_row(self, evidence)
+
+    async def find_novel_evidence_by_natural_key(
+        self,
+        project_id: str,
+        *,
+        evidence_type,
+        revision_id: Optional[str] = None,
+        document_id: Optional[str] = None,
+        span_start: Optional[int] = None,
+        span_end: Optional[int] = None,
+        quote_hash: Optional[str] = None,
+    ) -> Optional[knowledge.NovelEvidence]:
+        """Return the live (non-deleted) evidence matching one natural key, if any."""
+
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelEvidence.project_id == project_id,
+                knowledge.NovelEvidence.gmt_deleted.is_(None),
+                *_evidence_natural_key_conditions(
+                    evidence_type=evidence_type,
+                    revision_id=revision_id,
+                    document_id=document_id,
+                    span_start=span_start,
+                    span_end=span_end,
+                    quote_hash=quote_hash,
+                ),
+            ]
+            result = await session.execute(
+                select(knowledge.NovelEvidence)
+                .where(*conditions)
+                .order_by(knowledge.NovelEvidence.gmt_created.asc(), knowledge.NovelEvidence.id.asc())
+            )
+            return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def create_novel_evidence_idempotent(
+        self,
+        evidence: knowledge.NovelEvidence,
+        *,
+        evidence_type,
+        revision_id: Optional[str] = None,
+        document_id: Optional[str] = None,
+        span_start: Optional[int] = None,
+        span_end: Optional[int] = None,
+        quote_hash: Optional[str] = None,
+    ) -> knowledge.NovelEvidence:
+        """Insert ``evidence``; on a natural-key race, return the winning row.
+
+        The insert runs inside a savepoint so a real unique violation can be
+        told apart from any other ``IntegrityError``: if the natural key is found
+        afterwards the existing row wins, otherwise the error is re-raised.
+        """
+        natural_key = _evidence_natural_key_conditions(
+            evidence_type=evidence_type,
+            revision_id=revision_id,
+            document_id=document_id,
+            span_start=span_start,
+            span_end=span_end,
+            quote_hash=quote_hash,
+        )
+
+        async def _operation(session: AsyncSession):
+            try:
+                async with session.begin_nested():
+                    session.add(evidence)
+                    await session.flush()
+            except IntegrityError:
+                existing = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelEvidence)
+                            .where(
+                                knowledge.NovelEvidence.project_id == evidence.project_id,
+                                knowledge.NovelEvidence.gmt_deleted.is_(None),
+                                *natural_key,
+                            )
+                            .order_by(knowledge.NovelEvidence.gmt_created.asc(), knowledge.NovelEvidence.id.asc())
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing is not None:
+                    return existing
+                raise
+            await session.refresh(evidence)
+            return evidence
+
+        return await self.execute_with_transaction(_operation)
 
     async def get_novel_evidence(
         self, evidence_id: str, project_id: Optional[str] = None

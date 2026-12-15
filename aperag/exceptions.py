@@ -104,6 +104,9 @@ class ErrorCode(Enum):
     NOVEL_ENTITY_ALIAS_NOT_FOUND = ("NOVEL_ENTITY_ALIAS_NOT_FOUND", 2212, HTTPStatus.NOT_FOUND)
     NOVEL_RELATIONSHIP_NOT_FOUND = ("NOVEL_RELATIONSHIP_NOT_FOUND", 2213, HTTPStatus.NOT_FOUND)
     NOVEL_ENTITY_ALIAS_CONFLICT = ("NOVEL_ENTITY_ALIAS_CONFLICT", 2214, HTTPStatus.CONFLICT)
+    NOVEL_EVIDENCE_NOT_FOUND = ("NOVEL_EVIDENCE_NOT_FOUND", 2215, HTTPStatus.NOT_FOUND)
+    NOVEL_EVIDENCE_CONFLICT = ("NOVEL_EVIDENCE_CONFLICT", 2216, HTTPStatus.CONFLICT)
+    NOVEL_EVIDENCE_LINK_NOT_FOUND = ("NOVEL_EVIDENCE_LINK_NOT_FOUND", 2217, HTTPStatus.NOT_FOUND)
 
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
@@ -468,6 +471,40 @@ class NovelEntityAliasConflictException(BusinessException):
             message,
             {"entity_id": entity_id, "normalized_alias": normalized_alias},
         )
+
+
+class NovelEvidenceNotFoundException(BusinessException):
+    """Novel evidence not found (or not owned by the current user)."""
+
+    def __init__(self, evidence_id: str = None):
+        message = "Novel evidence not found"
+        if evidence_id:
+            message += f": {evidence_id}"
+        super().__init__(ErrorCode.NOVEL_EVIDENCE_NOT_FOUND, message, {"evidence_id": evidence_id})
+
+
+class NovelEvidenceConflictException(BusinessException):
+    """An update would collide with an existing evidence natural key."""
+
+    def __init__(self, evidence_id: str = None, detail: str = None):
+        message = "Evidence natural key already exists"
+        if evidence_id:
+            message += f": {evidence_id}"
+        super().__init__(
+            ErrorCode.NOVEL_EVIDENCE_CONFLICT,
+            message,
+            {"evidence_id": evidence_id, "detail": detail},
+        )
+
+
+class NovelEvidenceLinkNotFoundException(BusinessException):
+    """A novel evidence association row was not found (or not owned by the user)."""
+
+    def __init__(self, link_id: str = None):
+        message = "Novel evidence link not found"
+        if link_id:
+            message += f": {link_id}"
+        super().__init__(ErrorCode.NOVEL_EVIDENCE_LINK_NOT_FOUND, message, {"link_id": link_id})
 
 
 # Convenience functions for common exceptions
