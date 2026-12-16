@@ -24,14 +24,21 @@ they are assembled into :class:`aperag.db.ops.AsyncDatabaseOps`. A mixin method:
 - never performs ownership resolution or any other business decision beyond a
   simple ``project_id`` filter.
 
-The only "rich" method is :meth:`AsyncChapterRevisionRepositoryMixin.create_chapter_revision_atomic`,
-which encapsulates the row lock + append-only insert + compare-and-swap update
-that must happen atomically to keep revision numbers concurrency safe.
+Two "rich" methods exist:
+
+- :meth:`AsyncChapterRevisionRepositoryMixin.create_chapter_revision_atomic`
+  encapsulates the row lock + append-only insert + compare-and-swap update that
+  must happen atomically to keep revision numbers concurrency safe;
+- :meth:`AsyncNovelEntityRepositoryMixin.merge_novel_entities_atomic`
+  encapsulates the whole entity merge (lock, idempotency, knowledge migration
+  and audit log) in one transaction.
 """
 
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import Enum
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import case, func, or_, select, update
@@ -41,6 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aperag.db.models import Document, DocumentStatus
 from aperag.db.repositories.base import AsyncRepositoryProtocol
 from aperag.novel import knowledge_models as knowledge
+from aperag.novel.knowledge_resolution import build_relationship_assertion_key, normalize_story_time
 from aperag.novel.models import (
     ChapterRevision,
     DocumentSyncStatus,
@@ -71,6 +79,94 @@ class RevisionWriteResult:
 
     status: str
     revision: Optional[ChapterRevision] = None
+
+
+# --------------------------------------------------------------------------- #
+# Entity merge result
+# --------------------------------------------------------------------------- #
+
+ENTITY_MERGE_MERGED = "merged"
+ENTITY_MERGE_ALREADY_MERGED = "already_merged"
+ENTITY_MERGE_NOT_FOUND = "not_found"
+ENTITY_MERGE_SELF_MERGE = "self_merge"
+ENTITY_MERGE_INVALID_STATE = "invalid_state"
+
+#: Entity columns captured in the merge-log snapshots (append-only audit).
+ENTITY_SNAPSHOT_FIELDS = (
+    "id",
+    "project_id",
+    "entity_type",
+    "name",
+    "normalized_name",
+    "description",
+    "attributes",
+    "assertion_kind",
+    "analysis_source",
+    "confidence",
+    "review_status",
+    "reviewed_by",
+    "reviewed_at",
+    "review_note",
+    "first_appearance_chapter_id",
+    "first_appearance_revision_id",
+    "last_appearance_chapter_id",
+    "last_appearance_revision_id",
+    "merged_into_entity_id",
+    "has_current_evidence",
+    "row_version",
+    "gmt_created",
+    "gmt_updated",
+    "gmt_deleted",
+)
+
+
+def _snapshot_value(value):
+    """Convert a column value into something ``JSON`` can serialise.
+
+    Only the three types the knowledge tables actually use are converted:
+    ``Enum`` -> its value, ``Decimal`` -> string (no precision loss) and
+    ``datetime`` -> ISO-8601. Containers are walked recursively.
+    """
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _snapshot_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_value(item) for item in value]
+    return value
+
+
+def _entity_snapshot(entity) -> Dict[str, object]:
+    """Return a JSON-safe snapshot of an entity row."""
+    return {field: _snapshot_value(getattr(entity, field)) for field in ENTITY_SNAPSHOT_FIELDS}
+
+
+@dataclass
+class EntityMergeResult:
+    """Outcome of :meth:`merge_novel_entities_atomic`.
+
+    ``status`` is one of the ``ENTITY_MERGE_*`` constants. ``source_entity`` /
+    ``target_entity`` are set for every outcome that found both rows;
+    ``merge_log`` is set for ``merged`` (the new log) and ``already_merged``
+    (the existing log, which is *not* duplicated). The counters describe what
+    the transaction moved, and are all zero for non-``merged`` outcomes.
+    """
+
+    status: str
+    source_entity: Optional[knowledge.NovelEntity] = None
+    target_entity: Optional[knowledge.NovelEntity] = None
+    merge_log: Optional[knowledge.NovelEntityMergeLog] = None
+    aliases_migrated: int = 0
+    aliases_superseded: int = 0
+    relationships_migrated: int = 0
+    relationships_superseded: int = 0
+    relationships_retracted: int = 0
+    entity_evidence_migrated: int = 0
+    entity_evidence_kept: int = 0
 
 
 class AsyncNovelProjectRepositoryMixin(AsyncRepositoryProtocol):
@@ -1020,6 +1116,383 @@ class AsyncNovelEntityRepositoryMixin(AsyncRepositoryProtocol):
 
     async def soft_delete_novel_entity(self, entity_id: str, project_id: str) -> bool:
         return await _soft_delete_scoped_row(self, knowledge.NovelEntity, entity_id, project_id)
+
+    async def merge_novel_entities_atomic(
+        self,
+        project_id: str,
+        source_entity_id: str,
+        target_entity_id: str,
+        *,
+        merge_type: knowledge.MergeOperationType = knowledge.MergeOperationType.MANUAL_MERGE,
+        reason: Optional[str] = None,
+        operated_by: Optional[str] = None,
+    ) -> EntityMergeResult:
+        """Merge ``source_entity_id`` into ``target_entity_id`` in one transaction.
+
+        Steps inside the single transaction:
+
+        1. ``SELECT ... FOR UPDATE`` both entities in ascending id order (a fixed
+           order keeps two concurrent merges from dead-locking);
+        2. in-transaction idempotency: an existing ``source -> target`` merge log
+           is returned as-is (``already_merged``), nothing is rewritten;
+        3. re-validate the states *after* the locks (the service pre-check is
+           never trusted): only ``ACTIVE``-ish entities are mergeable, i.e. neither
+           side is ``MERGED`` and the source is not already pointed elsewhere;
+        4. load the live knowledge to migrate (ACTIVE aliases, ACTIVE relationships
+           in both directions, entity-evidence links) and capture the pre-merge
+           source snapshot;
+        5. migrate aliases (conflicts keep the target row, the source row becomes
+           ``SUPERSEDED`` pointing at it), relationships (endpoints rewritten and
+           the ``assertion_key`` recomputed with
+           :func:`build_relationship_assertion_key`; a resulting self link is
+           ``RETRACTED``, a duplicate ACTIVE key is ``SUPERSEDED`` and points at
+           the existing row) and entity-evidence links (duplicates keep both rows,
+           the source row is left untouched);
+        6. merge the entity fields into the target (target identity fields are
+           immutable, ``row_version`` is bumped);
+        7. mark the source ``MERGED`` + ``merged_into_entity_id`` (never deleted,
+           never renamed) and append the :class:`NovelEntityMergeLog` audit row.
+
+        Historical (``SUPERSEDED`` / ``RETRACTED`` / soft-deleted) rows are never
+        loaded, so neither their ownership nor their pointers are rewritten.
+        ``IntegrityError`` is deliberately *not* caught: an unexpected constraint
+        violation aborts (and rolls back) the whole merge instead of being masked.
+        """
+
+        if not project_id or not source_entity_id or not target_entity_id:
+            raise ValueError("project_id, source_entity_id and target_entity_id are required")
+        if not isinstance(merge_type, knowledge.MergeOperationType):
+            raise ValueError("merge_type must be a MergeOperationType")
+        if source_entity_id == target_entity_id:
+            return EntityMergeResult(ENTITY_MERGE_SELF_MERGE)
+
+        async def _operation(session: AsyncSession):
+            # 1. Lock both rows in a fixed order, scoped to the project.
+            locked: Dict[str, knowledge.NovelEntity] = {}
+            for entity_id in sorted((source_entity_id, target_entity_id)):
+                entity = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelEntity)
+                            .where(
+                                knowledge.NovelEntity.id == entity_id,
+                                knowledge.NovelEntity.project_id == project_id,
+                                knowledge.NovelEntity.gmt_deleted.is_(None),
+                            )
+                            .with_for_update()
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if entity is None:
+                    return EntityMergeResult(ENTITY_MERGE_NOT_FOUND)
+                locked[entity_id] = entity
+            source = locked[source_entity_id]
+            target = locked[target_entity_id]
+
+            # 2. Idempotent replay: the log is written in the same transaction as
+            #    the merge, so its presence means the merge already happened.
+            existing_log = (
+                (
+                    await session.execute(
+                        select(knowledge.NovelEntityMergeLog)
+                        .where(
+                            knowledge.NovelEntityMergeLog.project_id == project_id,
+                            knowledge.NovelEntityMergeLog.source_entity_id == source.id,
+                            knowledge.NovelEntityMergeLog.target_entity_id == target.id,
+                        )
+                        .order_by(
+                            knowledge.NovelEntityMergeLog.gmt_created.asc(),
+                            knowledge.NovelEntityMergeLog.id.asc(),
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if existing_log is not None:
+                return EntityMergeResult(ENTITY_MERGE_ALREADY_MERGED, source, target, existing_log)
+
+            # 3. Re-validate under the lock (a concurrent merge may have won).
+            other_side_merged = (
+                source.review_status == knowledge.KnowledgeReviewStatus.MERGED
+                or source.merged_into_entity_id is not None
+            )
+            target_unusable = (
+                target.review_status == knowledge.KnowledgeReviewStatus.MERGED
+                or target.merged_into_entity_id is not None
+            )
+            if other_side_merged or target_unusable:
+                return EntityMergeResult(ENTITY_MERGE_INVALID_STATE, source, target)
+
+            # 4. Load the live knowledge to migrate, plus the pre-merge snapshot.
+            source_snapshot = _entity_snapshot(source)
+            active_aliases = list(
+                (
+                    await session.execute(
+                        select(knowledge.NovelEntityAlias)
+                        .where(
+                            knowledge.NovelEntityAlias.project_id == project_id,
+                            knowledge.NovelEntityAlias.entity_id == source.id,
+                            knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+                            knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                        )
+                        .order_by(knowledge.NovelEntityAlias.id.asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            active_relationships = list(
+                (
+                    await session.execute(
+                        select(knowledge.NovelRelationship)
+                        .where(
+                            knowledge.NovelRelationship.project_id == project_id,
+                            or_(
+                                knowledge.NovelRelationship.source_entity_id == source.id,
+                                knowledge.NovelRelationship.target_entity_id == source.id,
+                            ),
+                            knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                            knowledge.NovelRelationship.gmt_deleted.is_(None),
+                        )
+                        .order_by(knowledge.NovelRelationship.id.asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            entity_links = list(
+                (
+                    await session.execute(
+                        select(knowledge.NovelEntityEvidence)
+                        .where(
+                            knowledge.NovelEntityEvidence.project_id == project_id,
+                            knowledge.NovelEntityEvidence.entity_id == source.id,
+                        )
+                        .order_by(knowledge.NovelEntityEvidence.id.asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            source_snapshot["aliases"] = [
+                {
+                    "id": alias.id,
+                    "alias_type": _snapshot_value(alias.alias_type),
+                    "normalized_alias": alias.normalized_alias,
+                    "state": _snapshot_value(alias.state),
+                }
+                for alias in active_aliases
+            ]
+            source_snapshot["relationships"] = [
+                {
+                    "id": relationship.id,
+                    "relationship_type": relationship.relationship_type,
+                    "source_entity_id": relationship.source_entity_id,
+                    "target_entity_id": relationship.target_entity_id,
+                    "assertion_key": relationship.assertion_key,
+                    "state": _snapshot_value(relationship.state),
+                }
+                for relationship in active_relationships
+            ]
+            source_snapshot["entity_evidence"] = [
+                {
+                    "id": link.id,
+                    "evidence_id": link.evidence_id,
+                    "link_type": _snapshot_value(link.link_type),
+                }
+                for link in entity_links
+            ]
+
+            # 5a. Aliases: migrate ownership; a collision keeps the target's ACTIVE
+            #     row and retires the source one *without* rewriting its history.
+            aliases_migrated = 0
+            aliases_superseded = 0
+            for alias in active_aliases:
+                conflicting_alias_id = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelEntityAlias.id).where(
+                                knowledge.NovelEntityAlias.project_id == project_id,
+                                knowledge.NovelEntityAlias.entity_id == target.id,
+                                knowledge.NovelEntityAlias.normalized_alias == alias.normalized_alias,
+                                knowledge.NovelEntityAlias.alias_type == alias.alias_type,
+                                knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+                                knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if conflicting_alias_id is not None:
+                    alias.state = knowledge.AssertionState.SUPERSEDED
+                    alias.superseded_by_alias_id = conflicting_alias_id
+                    aliases_superseded += 1
+                else:
+                    alias.entity_id = target.id
+                    aliases_migrated += 1
+                alias.gmt_updated = utc_now()
+                await session.flush()
+
+            # 5b. Relationships: rewrite the endpoints and the fingerprint; a self
+            #     link is retracted (ck_novel_relationship_endpoints) and a
+            #     duplicate ACTIVE assertion is superseded in favour of the winner.
+            relationships_migrated = 0
+            relationships_superseded = 0
+            relationships_retracted = 0
+            for relationship in active_relationships:
+                new_source_id = (
+                    target.id if relationship.source_entity_id == source.id else relationship.source_entity_id
+                )
+                new_target_id = (
+                    target.id if relationship.target_entity_id == source.id else relationship.target_entity_id
+                )
+                if new_source_id == new_target_id:
+                    relationship.state = knowledge.AssertionState.RETRACTED
+                    relationship.gmt_updated = utc_now()
+                    relationships_retracted += 1
+                    await session.flush()
+                    continue
+
+                new_assertion_key = build_relationship_assertion_key(
+                    project_id=project_id,
+                    source_entity_id=new_source_id,
+                    target_entity_id=new_target_id,
+                    relationship_type=relationship.relationship_type,
+                    is_directed=bool(relationship.is_directed),
+                    narrative_from_chapter_id=relationship.narrative_from_chapter_id,
+                    story_time_start=relationship.story_time_start,
+                )
+                duplicate_relationship_id = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelRelationship.id).where(
+                                knowledge.NovelRelationship.project_id == project_id,
+                                knowledge.NovelRelationship.assertion_key == new_assertion_key,
+                                knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                                knowledge.NovelRelationship.gmt_deleted.is_(None),
+                                knowledge.NovelRelationship.id != relationship.id,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if duplicate_relationship_id is not None:
+                    relationship.state = knowledge.AssertionState.SUPERSEDED
+                    relationship.superseded_by_relationship_id = duplicate_relationship_id
+                    relationship.gmt_updated = utc_now()
+                    relationships_superseded += 1
+                    await session.flush()
+                    continue
+
+                relationship.source_entity_id = new_source_id
+                relationship.target_entity_id = new_target_id
+                # Helper columns mirror the existing key-building rules (§3.3).
+                relationship.narrative_from_key = (
+                    relationship.narrative_from_chapter_id if relationship.narrative_from_chapter_id is not None else ""
+                )
+                normalized_story_time = normalize_story_time(relationship.story_time_start)
+                relationship.story_time_key = normalized_story_time if normalized_story_time is not None else ""
+                relationship.assertion_key = new_assertion_key
+                relationship.gmt_updated = utc_now()
+                relationships_migrated += 1
+                await session.flush()
+
+            # 5c. Entity-evidence links: a link the target already holds wins; the
+            #     source row is kept (never deleted) so `uq_novel_entity_evidence`
+            #     is never violated and the historical association survives.
+            existing_target_links = {
+                (row[0], row[1])
+                for row in (
+                    await session.execute(
+                        select(
+                            knowledge.NovelEntityEvidence.evidence_id,
+                            knowledge.NovelEntityEvidence.link_type,
+                        ).where(
+                            knowledge.NovelEntityEvidence.project_id == project_id,
+                            knowledge.NovelEntityEvidence.entity_id == target.id,
+                        )
+                    )
+                ).all()
+            }
+            entity_evidence_migrated = 0
+            entity_evidence_kept = 0
+            for link in entity_links:
+                link_key = (link.evidence_id, link.link_type)
+                if link_key in existing_target_links:
+                    entity_evidence_kept += 1
+                    continue
+                link.entity_id = target.id
+                existing_target_links.add(link_key)
+                entity_evidence_migrated += 1
+            await session.flush()
+
+            # 6. Merge the entity fields. Target name / normalized_name / type are
+            #    immutable; nothing here compares chapter revisions.
+            if not (target.description or "").strip() and (source.description or "").strip():
+                target.description = source.description
+            merged_attributes = dict(target.attributes or {})
+            for key, value in (source.attributes or {}).items():
+                if key not in merged_attributes:
+                    merged_attributes[key] = value
+            if merged_attributes != (target.attributes or {}):
+                target.attributes = merged_attributes
+            if target.first_appearance_chapter_id is None and source.first_appearance_chapter_id is not None:
+                target.first_appearance_chapter_id = source.first_appearance_chapter_id
+                target.first_appearance_revision_id = source.first_appearance_revision_id
+            if target.last_appearance_chapter_id is None and source.last_appearance_chapter_id is not None:
+                target.last_appearance_chapter_id = source.last_appearance_chapter_id
+                target.last_appearance_revision_id = source.last_appearance_revision_id
+            target.has_current_evidence = bool(target.has_current_evidence) or bool(source.has_current_evidence)
+            target.row_version = (target.row_version or 0) + 1
+            target.gmt_updated = utc_now()
+
+            # 7. Retire the source (never physically deleted, never renamed) and
+            #    append the audit row with the post-merge target snapshot.
+            source.review_status = knowledge.KnowledgeReviewStatus.MERGED
+            source.merged_into_entity_id = target.id
+            source.row_version = (source.row_version or 0) + 1
+            source.gmt_updated = utc_now()
+            await session.flush()
+            await session.refresh(target)
+            await session.refresh(source)
+
+            merge_log = knowledge.NovelEntityMergeLog(
+                project_id=project_id,
+                source_entity_id=source.id,
+                target_entity_id=target.id,
+                merge_type=merge_type,
+                reason=reason,
+                source_snapshot=source_snapshot,
+                target_snapshot=_entity_snapshot(target),
+                operated_by=operated_by,
+            )
+            session.add(merge_log)
+            await session.flush()
+            await session.refresh(merge_log)
+
+            return EntityMergeResult(
+                ENTITY_MERGE_MERGED,
+                source_entity=source,
+                target_entity=target,
+                merge_log=merge_log,
+                aliases_migrated=aliases_migrated,
+                aliases_superseded=aliases_superseded,
+                relationships_migrated=relationships_migrated,
+                relationships_superseded=relationships_superseded,
+                relationships_retracted=relationships_retracted,
+                entity_evidence_migrated=entity_evidence_migrated,
+                entity_evidence_kept=entity_evidence_kept,
+            )
+
+        return await self.execute_with_transaction(_operation)
 
 
 class AsyncNovelEntityAliasRepositoryMixin(AsyncRepositoryProtocol):

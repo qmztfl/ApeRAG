@@ -107,6 +107,8 @@ class ErrorCode(Enum):
     NOVEL_EVIDENCE_NOT_FOUND = ("NOVEL_EVIDENCE_NOT_FOUND", 2215, HTTPStatus.NOT_FOUND)
     NOVEL_EVIDENCE_CONFLICT = ("NOVEL_EVIDENCE_CONFLICT", 2216, HTTPStatus.CONFLICT)
     NOVEL_EVIDENCE_LINK_NOT_FOUND = ("NOVEL_EVIDENCE_LINK_NOT_FOUND", 2217, HTTPStatus.NOT_FOUND)
+    NOVEL_ENTITY_MERGE_CONFLICT = ("NOVEL_ENTITY_MERGE_CONFLICT", 2218, HTTPStatus.CONFLICT)
+    NOVEL_ENTITY_TYPE_MISMATCH = ("NOVEL_ENTITY_TYPE_MISMATCH", 2219, HTTPStatus.BAD_REQUEST)
 
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
@@ -505,6 +507,35 @@ class NovelEvidenceLinkNotFoundException(BusinessException):
         if link_id:
             message += f": {link_id}"
         super().__init__(ErrorCode.NOVEL_EVIDENCE_LINK_NOT_FOUND, message, {"link_id": link_id})
+
+
+class NovelEntityMergeConflictException(BusinessException):
+    """An entity merge is not allowed in the current state.
+
+    Covers an already merged source (into a different target), a merged target,
+    and any merge that would build a chain/cycle of merged entities.
+    """
+
+    def __init__(self, message: str, details: Dict[str, Any] = None):
+        super().__init__(ErrorCode.NOVEL_ENTITY_MERGE_CONFLICT, message, details)
+
+
+class NovelEntityTypeMismatchException(BusinessException):
+    """Two entities of different types cannot be merged."""
+
+    def __init__(self, source_entity_id: str, target_entity_id: str, source_entity_type=None, target_entity_type=None):
+        source_type = getattr(source_entity_type, "value", source_entity_type)
+        target_type = getattr(target_entity_type, "value", target_entity_type)
+        super().__init__(
+            ErrorCode.NOVEL_ENTITY_TYPE_MISMATCH,
+            "entities of different types cannot be merged",
+            {
+                "source_entity_id": source_entity_id,
+                "target_entity_id": target_entity_id,
+                "source_entity_type": source_type,
+                "target_entity_type": target_type,
+            },
+        )
 
 
 # Convenience functions for common exceptions

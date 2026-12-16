@@ -25,7 +25,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from aperag.db.models import Base
 from aperag.db.ops import AsyncDatabaseOps
 from aperag.novel import knowledge_models as km
+from aperag.novel.knowledge_resolution import build_relationship_assertion_key
 from aperag.novel.models import ChapterRevision, NovelChapter, NovelProject, RevisionSourceType
+from aperag.novel.repositories import (
+    ENTITY_MERGE_ALREADY_MERGED,
+    ENTITY_MERGE_INVALID_STATE,
+    ENTITY_MERGE_MERGED,
+    ENTITY_MERGE_NOT_FOUND,
+    ENTITY_MERGE_SELF_MERGE,
+)
 from aperag.utils.utils import utc_now
 
 
@@ -38,14 +46,40 @@ async def _make_project(repo, title="Novel"):
     return await repo.create_novel_project(NovelProject(user_id="repo-user", title=title))
 
 
-async def _make_entity(repo, project_id, name="Alice", normalized_name="alice"):
+async def _make_entity(repo, project_id, name="Alice", normalized_name="alice", **values):
     return await repo.create_novel_entity(
         km.NovelEntity(
             project_id=project_id,
             entity_type=km.NovelEntityType.CHARACTER,
             name=name,
             normalized_name=normalized_name,
+            **values,
         )
+    )
+
+
+async def _make_alias(repo, project_id, entity_id, alias_text, normalized_alias):
+    return await repo.create_novel_entity_alias(
+        km.NovelEntityAlias(
+            project_id=project_id,
+            entity_id=entity_id,
+            alias_type=km.EntityAliasType.ALIAS,
+            alias_text=alias_text,
+            normalized_alias=normalized_alias,
+        )
+    )
+
+
+def _assertion_key(project_id, source_id, target_id, relationship_type="ALLY", story_time=None):
+    """Compute the real fingerprint so the tests never invent a key format."""
+    return build_relationship_assertion_key(
+        project_id=project_id,
+        source_entity_id=source_id,
+        target_entity_id=target_id,
+        relationship_type=relationship_type,
+        is_directed=True,
+        narrative_from_chapter_id=None,
+        story_time_start=story_time,
     )
 
 
@@ -544,3 +578,231 @@ async def test_concurrent_claim_has_exactly_one_winner(tmp_path):
         assert winner.attempt_count == 1
     finally:
         await engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# Entity merge (M2.3.4)
+# --------------------------------------------------------------------------- #
+
+
+async def test_merge_entities_atomic_migrates_knowledge_and_appends_log(repo):
+    project = await _make_project(repo)
+    source = await _make_entity(
+        repo,
+        project.id,
+        "Ailin",
+        "ailin",
+        description="The healer",
+        attributes={"age": 30, "title": "healer"},
+        has_current_evidence=True,
+    )
+    target = await _make_entity(
+        repo, project.id, "Ailin Prime", "ailin prime", description=" ", attributes={"title": "leader"}
+    )
+    bob = await _make_entity(repo, project.id, "Bob", "bob")
+
+    # Alias knowledge: one migrates, one collides with an existing target alias.
+    target_alias = await _make_alias(repo, project.id, target.id, "Queen", "queen")
+    colliding_alias = await _make_alias(repo, project.id, source.id, "Queen", "queen")
+    migrated_alias = await _make_alias(repo, project.id, source.id, "Little Ailin", "little ailin")
+
+    # Relationship knowledge: outgoing, incoming, self link and duplicate.
+    outgoing = await repo.create_relationship_superseding_atomic(
+        _make_relationship(
+            repo,
+            project.id,
+            source.id,
+            bob.id,
+            _assertion_key(project.id, source.id, bob.id, story_time="Spring"),
+            story_time_start="Spring",
+        )
+    )
+    incoming = await repo.create_relationship_superseding_atomic(
+        _make_relationship(repo, project.id, bob.id, source.id, _assertion_key(project.id, bob.id, source.id))
+    )
+    self_link = await repo.create_relationship_superseding_atomic(
+        _make_relationship(repo, project.id, source.id, target.id, "pre-merge-source-target-key")
+    )
+    winner = await repo.create_relationship_superseding_atomic(
+        _make_relationship(
+            repo,
+            project.id,
+            target.id,
+            bob.id,
+            _assertion_key(project.id, target.id, bob.id, story_time="Winter"),
+            story_time_start="Winter",
+        )
+    )
+    duplicate = await repo.create_relationship_superseding_atomic(
+        _make_relationship(
+            repo,
+            project.id,
+            source.id,
+            bob.id,
+            _assertion_key(project.id, source.id, bob.id, story_time="Winter"),
+            story_time_start="Winter",
+        )
+    )
+
+    # Evidence knowledge: one link is already held by the target, one moves.
+    shared_evidence = await _make_evidence(repo, project.id, quote_hash="shared-evidence")
+    moved_evidence = await _make_evidence(repo, project.id, quote_hash="moved-evidence")
+    await repo.create_link(
+        km.NovelEntityEvidence(project_id=project.id, entity_id=source.id, evidence_id=shared_evidence.id)
+    )
+    moved_link = await repo.create_link(
+        km.NovelEntityEvidence(project_id=project.id, entity_id=source.id, evidence_id=moved_evidence.id)
+    )
+    await repo.create_link(
+        km.NovelEntityEvidence(project_id=project.id, entity_id=target.id, evidence_id=shared_evidence.id)
+    )
+
+    result = await repo.merge_novel_entities_atomic(
+        project.id, source.id, target.id, reason="same person", operated_by="user-1"
+    )
+
+    assert result.status == ENTITY_MERGE_MERGED
+    assert (result.aliases_migrated, result.aliases_superseded) == (1, 1)
+    assert (result.relationships_migrated, result.relationships_superseded, result.relationships_retracted) == (2, 1, 1)
+    assert (result.entity_evidence_migrated, result.entity_evidence_kept) == (1, 1)
+
+    # Source stays, with identity untouched and history preserved.
+    stored_source = await repo.get_novel_entity(source.id, project.id)
+    assert stored_source.review_status == km.KnowledgeReviewStatus.MERGED
+    assert stored_source.merged_into_entity_id == target.id
+    assert stored_source.gmt_deleted is None
+    assert stored_source.name == "Ailin" and stored_source.description == "The healer"
+    assert stored_source.attributes == {"age": 30, "title": "healer"}
+    assert stored_source.row_version == 2
+
+    # Target keeps its identity fields and absorbs only what it was missing.
+    stored_target = await repo.get_novel_entity(target.id, project.id)
+    assert stored_target.name == "Ailin Prime" and stored_target.normalized_name == "ailin prime"
+    assert stored_target.entity_type == km.NovelEntityType.CHARACTER
+    assert stored_target.description == "The healer"
+    assert stored_target.attributes == {"title": "leader", "age": 30}
+    assert stored_target.has_current_evidence is True
+    assert stored_target.merged_into_entity_id is None
+    assert stored_target.row_version == 2
+
+    # Aliases: ownership moves for the live one, the conflicting one is retired.
+    stored_migrated_alias = await repo.get_novel_entity_alias(migrated_alias.id, project.id)
+    assert stored_migrated_alias.entity_id == target.id
+    assert stored_migrated_alias.state == km.AssertionState.ACTIVE
+    stored_colliding_alias = await repo.get_novel_entity_alias(colliding_alias.id, project.id)
+    assert stored_colliding_alias.entity_id == source.id
+    assert stored_colliding_alias.state == km.AssertionState.SUPERSEDED
+    assert stored_colliding_alias.superseded_by_alias_id == target_alias.id
+
+    # Relationships: endpoints rewritten, fingerprint recomputed with the helper.
+    stored_outgoing = await repo.get_novel_relationship(outgoing.id, project.id)
+    assert (stored_outgoing.source_entity_id, stored_outgoing.target_entity_id) == (target.id, bob.id)
+    assert stored_outgoing.assertion_key == _assertion_key(project.id, target.id, bob.id, story_time="Spring")
+    assert stored_outgoing.story_time_key == "Spring" and stored_outgoing.narrative_from_key == ""
+    assert stored_outgoing.state == km.AssertionState.ACTIVE
+    stored_incoming = await repo.get_novel_relationship(incoming.id, project.id)
+    assert (stored_incoming.source_entity_id, stored_incoming.target_entity_id) == (bob.id, target.id)
+    assert stored_incoming.assertion_key == _assertion_key(project.id, bob.id, target.id)
+
+    stored_self_link = await repo.get_novel_relationship(self_link.id, project.id)
+    assert stored_self_link.state == km.AssertionState.RETRACTED
+    assert (stored_self_link.source_entity_id, stored_self_link.target_entity_id) == (source.id, target.id)
+    assert stored_self_link.assertion_key == "pre-merge-source-target-key"
+
+    stored_duplicate = await repo.get_novel_relationship(duplicate.id, project.id)
+    assert stored_duplicate.state == km.AssertionState.SUPERSEDED
+    assert stored_duplicate.superseded_by_relationship_id == winner.id
+    assert (stored_duplicate.source_entity_id, stored_duplicate.target_entity_id) == (source.id, bob.id)
+
+    # Evidence links: the duplicate stays on the source, the other one moves.
+    source_links = await repo.list_links_by_target(source.id, project.id)
+    assert [link.evidence_id for link in source_links] == [shared_evidence.id]
+    target_links = await repo.list_links_by_target(target.id, project.id)
+    assert {link.evidence_id for link in target_links} == {shared_evidence.id, moved_evidence.id}
+    assert (await repo.get_link(moved_link.id, project.id)).entity_id == target.id
+
+    # The audit row is append-only, snapshots are JSON-safe (enums as values).
+    logs = await repo.list_merge_logs_by_project(project.id)
+    assert len(logs) == 1
+    merge_log = logs[0]
+    assert (merge_log.source_entity_id, merge_log.target_entity_id) == (source.id, target.id)
+    assert merge_log.merge_type == km.MergeOperationType.MANUAL_MERGE
+    assert merge_log.reason == "same person" and merge_log.operated_by == "user-1"
+    assert merge_log.source_snapshot["review_status"] == "CANDIDATE"
+    assert merge_log.source_snapshot["row_version"] == 1
+    assert merge_log.source_snapshot["attributes"] == {"age": 30, "title": "healer"}
+    assert isinstance(merge_log.source_snapshot["gmt_created"], str)
+    assert merge_log.source_snapshot["merged_into_entity_id"] is None
+    assert len(merge_log.source_snapshot["aliases"]) == 2
+    assert len(merge_log.source_snapshot["relationships"]) == 4
+    assert len(merge_log.source_snapshot["entity_evidence"]) == 2
+    assert merge_log.target_snapshot["review_status"] == "CANDIDATE"
+    assert merge_log.target_snapshot["row_version"] == 2
+    assert merge_log.target_snapshot["attributes"] == {"title": "leader", "age": 30}
+
+
+async def test_merge_entities_atomic_is_idempotent_and_rejects_invalid_states(repo):
+    project = await _make_project(repo)
+    source = await _make_entity(repo, project.id, "Source", "source")
+    target = await _make_entity(repo, project.id, "Target", "target")
+    third = await _make_entity(repo, project.id, "Third", "third")
+
+    first = await repo.merge_novel_entities_atomic(project.id, source.id, target.id)
+    assert first.status == ENTITY_MERGE_MERGED
+
+    replay = await repo.merge_novel_entities_atomic(project.id, source.id, target.id)
+    assert replay.status == ENTITY_MERGE_ALREADY_MERGED
+    assert replay.merge_log.id == first.merge_log.id
+    assert len(await repo.list_merge_logs_by_project(project.id)) == 1
+    # The replay must not bump versions a second time.
+    assert (await repo.get_novel_entity(source.id, project.id)).row_version == 2
+    assert (await repo.get_novel_entity(target.id, project.id)).row_version == 2
+
+    assert (await repo.merge_novel_entities_atomic(project.id, source.id, source.id)).status == ENTITY_MERGE_SELF_MERGE
+    assert (
+        await repo.merge_novel_entities_atomic(project.id, source.id, third.id)
+    ).status == ENTITY_MERGE_INVALID_STATE
+    assert (
+        await repo.merge_novel_entities_atomic(project.id, third.id, source.id)
+    ).status == ENTITY_MERGE_INVALID_STATE
+
+    other_project = await _make_project(repo, "Other")
+    foreign = await _make_entity(repo, other_project.id, "Foreign", "foreign")
+    assert (await repo.merge_novel_entities_atomic(project.id, foreign.id, target.id)).status == ENTITY_MERGE_NOT_FOUND
+    assert (
+        await repo.merge_novel_entities_atomic(project.id, "ne-missing", target.id)
+    ).status == ENTITY_MERGE_NOT_FOUND
+
+    # Failed attempts leave exactly the one log row from the successful merge.
+    assert len(await repo.list_merge_logs_by_project(project.id)) == 1
+
+
+async def test_merge_entities_atomic_rolls_back_whole_transaction(repo, novel_session, monkeypatch):
+    project = await _make_project(repo)
+    source = await _make_entity(repo, project.id, "Source", "source")
+    target = await _make_entity(repo, project.id, "Target", "target")
+    bob = await _make_entity(repo, project.id, "Bob", "bob")
+    alias = await _make_alias(repo, project.id, source.id, "S", "s")
+    relationship = await repo.create_relationship_superseding_atomic(
+        _make_relationship(repo, project.id, source.id, bob.id, _assertion_key(project.id, source.id, bob.id))
+    )
+
+    def _explode(*args, **kwargs):
+        raise RuntimeError("assertion key failure")
+
+    # Fail *after* the alias migration so the savepoint rollback is observable.
+    monkeypatch.setattr("aperag.novel.repositories.build_relationship_assertion_key", _explode)
+    with pytest.raises(RuntimeError, match="assertion key failure"):
+        async with novel_session.begin_nested():
+            await repo.merge_novel_entities_atomic(project.id, source.id, target.id)
+
+    await novel_session.refresh(alias)
+    assert alias.entity_id == source.id
+    await novel_session.refresh(relationship)
+    assert (relationship.source_entity_id, relationship.target_entity_id) == (source.id, bob.id)
+    await novel_session.refresh(source)
+    assert source.review_status == km.KnowledgeReviewStatus.CANDIDATE
+    assert source.merged_into_entity_id is None and source.row_version == 1
+    await novel_session.refresh(target)
+    assert target.row_version == 1
+    assert await repo.list_merge_logs_by_project(project.id) == []
