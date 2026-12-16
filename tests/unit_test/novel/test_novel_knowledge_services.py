@@ -27,6 +27,7 @@ from aperag.exceptions import (
     NovelEntityAliasConflictException,
     NovelEntityAliasNotFoundException,
     NovelEntityNotFoundException,
+    NovelInvalidOperationException,
     NovelProjectNotFoundException,
     NovelRelationshipNotFoundException,
     ValidationException,
@@ -334,6 +335,103 @@ async def test_alias_supersede_is_idempotent_and_keeps_history(project_service, 
         await alias_service.supersede_alias(old.id, "user1", "nea-missing")
 
 
+async def test_alias_supersede_requires_same_entity(project_service, entity_service, alias_service):
+    """An alias may only be superseded by an alias of the very same entity."""
+    project = await _make_project(project_service)
+    alice = await _make_entity(entity_service, project.id, name="Alice")
+    bob = await _make_entity(entity_service, project.id, name="Bob")
+    old = await alias_service.create_alias(
+        project.id, "user1", entity_id=alice.id, alias_type=EntityAliasType.ALIAS, alias_text="Old Name"
+    )
+    foreign = await alias_service.create_alias(
+        project.id, "user1", entity_id=bob.id, alias_type=EntityAliasType.ALIAS, alias_text="Bobby"
+    )
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await alias_service.supersede_alias(old.id, "user1", foreign.id)
+    assert "same entity" in str(excinfo.value)
+
+    stored = await alias_service.get_alias(old.id, "user1")
+    assert stored.state == AssertionState.ACTIVE
+    assert stored.superseded_by_alias_id is None
+
+
+async def test_alias_supersede_rejects_cross_project_replacement(project_service, entity_service, alias_service):
+    project_a = await _make_project(project_service, title="A")
+    project_b = await _make_project(project_service, title="B")
+    entity_a = await _make_entity(entity_service, project_a.id, name="Alice")
+    entity_b = await _make_entity(entity_service, project_b.id, name="Alice")
+    old = await alias_service.create_alias(
+        project_a.id, "user1", entity_id=entity_a.id, alias_type=EntityAliasType.ALIAS, alias_text="Old Name"
+    )
+    foreign = await alias_service.create_alias(
+        project_b.id, "user1", entity_id=entity_b.id, alias_type=EntityAliasType.ALIAS, alias_text="New Name"
+    )
+
+    with pytest.raises(NovelEntityAliasNotFoundException):
+        await alias_service.supersede_alias(old.id, "user1", foreign.id)
+    assert (await alias_service.get_alias(old.id, "user1")).state == AssertionState.ACTIVE
+
+
+async def test_alias_supersede_rejects_superseded_replacement(project_service, entity_service, alias_service):
+    project = await _make_project(project_service)
+    entity = await _make_entity(entity_service, project.id)
+
+    async def _new_alias(text):
+        return await alias_service.create_alias(
+            project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text=text
+        )
+
+    source = await _new_alias("Source")
+    middle = await _new_alias("Middle")
+    newest = await _new_alias("Newest")
+
+    await alias_service.supersede_alias(middle.id, "user1", newest.id)
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await alias_service.supersede_alias(source.id, "user1", middle.id)
+    assert "replacement alias is not in an active state" in str(excinfo.value)
+    assert (await alias_service.get_alias(source.id, "user1")).state == AssertionState.ACTIVE
+
+
+async def test_alias_supersede_rejects_retracted_replacement(project_service, entity_service, alias_service):
+    project = await _make_project(project_service)
+    entity = await _make_entity(entity_service, project.id)
+    source = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="Source"
+    )
+    retracted = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="Retracted"
+    )
+    await alias_service.db_ops.update_novel_entity_alias(retracted.id, project.id, {"state": AssertionState.RETRACTED})
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await alias_service.supersede_alias(source.id, "user1", retracted.id)
+    assert "replacement alias is not in an active state" in str(excinfo.value)
+    assert (await alias_service.get_alias(source.id, "user1")).state == AssertionState.ACTIVE
+
+
+async def test_alias_supersede_still_rejects_non_supersedable_source(project_service, entity_service, alias_service):
+    project = await _make_project(project_service)
+    entity = await _make_entity(entity_service, project.id)
+    source = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="Source"
+    )
+    first_replacement = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="First"
+    )
+    second_replacement = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="Second"
+    )
+
+    await alias_service.supersede_alias(source.id, "user1", first_replacement.id)
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await alias_service.supersede_alias(source.id, "user1", second_replacement.id)
+    assert "not in a supersedable state" in str(excinfo.value)
+    assert (await alias_service.get_alias(source.id, "user1")).superseded_by_alias_id == first_replacement.id
+
+
 async def test_alias_soft_delete_and_cross_project_rejected(project_service, entity_service, alias_service):
     project = await _make_project(project_service)
     entity = await _make_entity(entity_service, project.id)
@@ -566,6 +664,119 @@ async def test_relationship_explicit_supersede_is_idempotent(project_service, en
 
     with pytest.raises(NovelRelationshipNotFoundException):
         await relationship_service.supersede_relationship(old.id, "user1", "nrl-missing")
+
+
+async def test_relationship_supersede_rejects_cross_project_replacement(
+    project_service, entity_service, relationship_service
+):
+    project_a = await _make_project(project_service, title="A")
+    project_b = await _make_project(project_service, title="B")
+    alice_a = await _make_entity(entity_service, project_a.id, name="Alice")
+    bob_a = await _make_entity(entity_service, project_a.id, name="Bob")
+    alice_b = await _make_entity(entity_service, project_b.id, name="Alice")
+    bob_b = await _make_entity(entity_service, project_b.id, name="Bob")
+
+    source = await relationship_service.create_relationship(
+        project_a.id, "user1", relationship_type="ALLY", source_entity_id=alice_a.id, target_entity_id=bob_a.id
+    )
+    foreign = await relationship_service.create_relationship(
+        project_b.id, "user1", relationship_type="ALLY", source_entity_id=alice_b.id, target_entity_id=bob_b.id
+    )
+
+    with pytest.raises(NovelRelationshipNotFoundException):
+        await relationship_service.supersede_relationship(source.id, "user1", foreign.id)
+    assert (await relationship_service.get_relationship(source.id, "user1")).state == AssertionState.ACTIVE
+
+
+async def test_relationship_supersede_rejects_superseded_replacement(
+    project_service, entity_service, relationship_service
+):
+    project = await _make_project(project_service)
+    alice = await _make_entity(entity_service, project.id, name="Alice")
+    bob = await _make_entity(entity_service, project.id, name="Bob")
+
+    async def _new_relationship(story_time):
+        return await relationship_service.create_relationship(
+            project.id,
+            "user1",
+            relationship_type="ALLY",
+            source_entity_id=alice.id,
+            target_entity_id=bob.id,
+            story_time_start=story_time,
+        )
+
+    source = await _new_relationship("Spring")
+    middle = await _new_relationship("Winter")
+    newest = await _new_relationship("Summer")
+
+    await relationship_service.supersede_relationship(middle.id, "user1", newest.id)
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await relationship_service.supersede_relationship(source.id, "user1", middle.id)
+    assert "replacement relationship is not in an active state" in str(excinfo.value)
+    assert (await relationship_service.get_relationship(source.id, "user1")).state == AssertionState.ACTIVE
+
+
+async def test_relationship_supersede_rejects_retracted_replacement(
+    project_service, entity_service, relationship_service
+):
+    project = await _make_project(project_service)
+    alice = await _make_entity(entity_service, project.id, name="Alice")
+    bob = await _make_entity(entity_service, project.id, name="Bob")
+    source = await relationship_service.create_relationship(
+        project.id,
+        "user1",
+        relationship_type="ALLY",
+        source_entity_id=alice.id,
+        target_entity_id=bob.id,
+        story_time_start="Spring",
+    )
+    retracted = await relationship_service.create_relationship(
+        project.id,
+        "user1",
+        relationship_type="ALLY",
+        source_entity_id=alice.id,
+        target_entity_id=bob.id,
+        story_time_start="Winter",
+    )
+    await relationship_service.db_ops.update_novel_relationship(
+        retracted.id, project.id, {"state": AssertionState.RETRACTED}
+    )
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await relationship_service.supersede_relationship(source.id, "user1", retracted.id)
+    assert "replacement relationship is not in an active state" in str(excinfo.value)
+    assert (await relationship_service.get_relationship(source.id, "user1")).state == AssertionState.ACTIVE
+
+
+async def test_relationship_supersede_still_rejects_non_supersedable_source(
+    project_service, entity_service, relationship_service
+):
+    project = await _make_project(project_service)
+    alice = await _make_entity(entity_service, project.id, name="Alice")
+    bob = await _make_entity(entity_service, project.id, name="Bob")
+
+    async def _new_relationship(story_time):
+        return await relationship_service.create_relationship(
+            project.id,
+            "user1",
+            relationship_type="ALLY",
+            source_entity_id=alice.id,
+            target_entity_id=bob.id,
+            story_time_start=story_time,
+        )
+
+    source = await _new_relationship("Spring")
+    first_replacement = await _new_relationship("Winter")
+    second_replacement = await _new_relationship("Summer")
+
+    await relationship_service.supersede_relationship(source.id, "user1", first_replacement.id)
+
+    with pytest.raises(NovelInvalidOperationException) as excinfo:
+        await relationship_service.supersede_relationship(source.id, "user1", second_replacement.id)
+    assert "not in a supersedable state" in str(excinfo.value)
+    stored = await relationship_service.get_relationship(source.id, "user1")
+    assert stored.superseded_by_relationship_id == first_replacement.id
 
 
 async def test_relationship_failed_supersede_leaves_no_half_product(

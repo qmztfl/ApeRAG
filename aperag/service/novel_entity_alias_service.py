@@ -175,7 +175,10 @@ class NovelEntityAliasService:
     ) -> NovelEntityAlias:
         """Mark an ACTIVE alias SUPERSEDED, pointing at its replacement.
 
-        Repeating the same request is idempotent; history is retained.
+        The replacement must be a live alias of the *same* entity in the same
+        project and must itself still be ``ACTIVE``: an alias can never be
+        superseded by (or chain into) a historical row. Repeating the same
+        request is idempotent; history is retained.
         """
         alias = await self._resolve_alias(alias_id, user_id)
         replacement = await self.db_ops.get_novel_entity_alias(superseded_by_alias_id, alias.project_id)
@@ -183,6 +186,21 @@ class NovelEntityAliasService:
             raise NovelEntityAliasNotFoundException(superseded_by_alias_id)
         if replacement.id == alias.id:
             raise NovelInvalidOperationException("an alias cannot supersede itself", {"alias_id": alias_id})
+        if replacement.entity_id != alias.entity_id:
+            raise NovelInvalidOperationException(
+                "an alias can only be superseded by an alias of the same entity",
+                {
+                    "alias_id": alias_id,
+                    "entity_id": alias.entity_id,
+                    "replacement_alias_id": superseded_by_alias_id,
+                    "replacement_entity_id": replacement.entity_id,
+                },
+            )
+        if replacement.state != AssertionState.ACTIVE:
+            raise NovelInvalidOperationException(
+                "replacement alias is not in an active state",
+                {"replacement_alias_id": superseded_by_alias_id, "state": replacement.state},
+            )
 
         result = await self.db_ops.supersede_novel_entity_alias(
             alias_id,

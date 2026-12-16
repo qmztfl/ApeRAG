@@ -378,6 +378,134 @@ async def test_create_computes_and_checks_quote_hash(evidence_service, project_s
         )
 
 
+# --------------------------------------------------------------------------- #
+# 8.1b quote_hash format validation (M2.3.3.1)
+# --------------------------------------------------------------------------- #
+
+_DIGEST = _quote_hash("A quote")
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [
+        pytest.param(_DIGEST[:-1], id="63-chars-too-short"),
+        pytest.param(_DIGEST + "0", id="65-chars-too-long"),
+        pytest.param("sha256:" + _DIGEST, id="algorithm-prefix"),
+        pytest.param(_DIGEST[:63] + "g", id="non-hex-character"),
+        pytest.param(" " + _DIGEST[1:], id="leading-whitespace"),
+        pytest.param(_DIGEST[:32] + " " + _DIGEST[33:], id="inner-whitespace"),
+        pytest.param(_DIGEST[:32] + "-" + _DIGEST[33:], id="separator"),
+        pytest.param("", id="empty-string"),
+    ],
+)
+async def test_create_rejects_malformed_quote_hash(evidence_service, project_service, repo, novel_session, bad_hash):
+    """A supplied quote_hash must be exactly 64 hex characters, with no quote."""
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    with pytest.raises(ValidationException) as excinfo:
+        await evidence_service.create_evidence(
+            project.id,
+            "user1",
+            chapter_id=chapter.id,
+            revision_id=revision.id,
+            quote_hash=bad_hash,
+        )
+    assert "quote_hash" in str(excinfo.value)
+    assert await evidence_service.list_evidence(project.id, "user1", include_deleted=True) == []
+
+
+async def test_create_rejects_malformed_quote_hash_even_with_quote(
+    evidence_service, project_service, repo, novel_session
+):
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    with pytest.raises(ValidationException):
+        await evidence_service.create_evidence(
+            project.id,
+            "user1",
+            chapter_id=chapter.id,
+            revision_id=revision.id,
+            quote="A quote",
+            quote_hash="sha256:" + _DIGEST,
+        )
+
+
+async def test_create_accepts_lowercase_quote_hash_anchor_without_quote(
+    evidence_service, project_service, repo, novel_session
+):
+    """A well-formed hash is a sufficient anchor on its own (§3.4)."""
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    evidence = await evidence_service.create_evidence(
+        project.id, "user1", chapter_id=chapter.id, revision_id=revision.id, quote_hash=_DIGEST
+    )
+
+    assert evidence.quote is None
+    assert evidence.quote_hash == _DIGEST
+    assert evidence.span_start is None
+
+
+async def test_create_accepts_uppercase_quote_hash_anchor(evidence_service, project_service, repo, novel_session):
+    """Hex digits are case-insensitive: an upper-case digest is a valid anchor."""
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+    upper = _DIGEST.upper()
+
+    evidence = await evidence_service.create_evidence(
+        project.id, "user1", chapter_id=chapter.id, revision_id=revision.id, quote_hash=upper
+    )
+
+    assert evidence.quote is None
+    assert evidence.quote_hash == upper
+
+
+async def test_create_quote_hash_must_match_the_exact_quote_text(
+    evidence_service, project_service, repo, novel_session
+):
+    """The digest is over the raw UTF-8 text: no stripping or normalisation."""
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    with pytest.raises(ValidationException):
+        await evidence_service.create_evidence(
+            project.id,
+            "user1",
+            chapter_id=chapter.id,
+            revision_id=revision.id,
+            quote=" A quote ",
+            quote_hash=_quote_hash("A quote"),
+        )
+
+    evidence = await evidence_service.create_evidence(
+        project.id,
+        "user1",
+        chapter_id=chapter.id,
+        revision_id=revision.id,
+        quote=" A quote ",
+        quote_hash=_quote_hash(" A quote "),
+    )
+    assert evidence.quote == " A quote "
+    assert evidence.quote_hash == _quote_hash(" A quote ")
+
+
+async def test_create_reuses_existing_row_for_a_valid_hash_anchor(
+    evidence_service, project_service, repo, novel_session
+):
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    first = await evidence_service.create_evidence(
+        project.id, "user1", chapter_id=chapter.id, revision_id=revision.id, quote_hash=_DIGEST
+    )
+    repeated = await evidence_service.create_evidence(
+        project.id, "user1", chapter_id=chapter.id, revision_id=revision.id, quote_hash=_DIGEST
+    )
+    assert repeated.id == first.id
+
+
 async def test_create_reuses_same_natural_key(evidence_service, project_service, repo, novel_session):
     project, _ = await _make_project(project_service, novel_session)
     chapter, revision = await _make_chapter_and_revision(repo, project.id)

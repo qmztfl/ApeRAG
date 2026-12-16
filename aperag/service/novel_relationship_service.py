@@ -232,7 +232,12 @@ class NovelRelationshipService:
         narrative_to_chapter_id: Optional[str] = None,
         narrative_to_revision_id: Optional[str] = None,
     ) -> NovelRelationship:
-        """Mark an ACTIVE relationship SUPERSEDED, pointing at an existing replacement."""
+        """Mark an ACTIVE relationship SUPERSEDED, pointing at an existing replacement.
+
+        The replacement must be a live relationship of the same project and must
+        itself still be ``ACTIVE``: an assertion can never be superseded by a
+        historical row.
+        """
         relationship = await self._resolve_relationship(relationship_id, user_id)
         replacement = await self.db_ops.get_novel_relationship(superseded_by_relationship_id, relationship.project_id)
         if replacement is None:
@@ -240,6 +245,11 @@ class NovelRelationshipService:
         if replacement.id == relationship.id:
             raise NovelInvalidOperationException(
                 "a relationship cannot supersede itself", {"relationship_id": relationship_id}
+            )
+        if replacement.state != AssertionState.ACTIVE:
+            raise NovelInvalidOperationException(
+                "replacement relationship is not in an active state",
+                {"replacement_relationship_id": superseded_by_relationship_id, "state": replacement.state},
             )
 
         result = await self.db_ops.supersede_novel_relationship(

@@ -29,6 +29,7 @@ opens its own sessions or runs ad-hoc SQL. Two responsibilities live here:
 
 import hashlib
 import logging
+import re
 from typing import Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError
@@ -80,6 +81,18 @@ _ALLOWED_EVIDENCE_UPDATE_FIELDS = frozenset(
 def _quote_hash(value: str) -> str:
     """``sha256`` of ``value`` encoded as UTF-8 (the ``quote_hash`` contract)."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+#: A SHA-256 hex digest: exactly 64 hexadecimal characters, no whitespace/affixes.
+_QUOTE_HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _validate_quote_hash(quote_hash: str) -> None:
+    """Reject any ``quote_hash`` that is not a 64-char SHA-256 hex digest."""
+    if not _QUOTE_HASH_RE.fullmatch(quote_hash):
+        raise ValidationException(
+            "quote_hash must be a 64-character SHA-256 hexadecimal digest", {"quote_hash": quote_hash}
+        )
 
 
 class NovelEvidenceService:
@@ -176,13 +189,20 @@ class NovelEvidenceService:
             raise ValidationException("a span requires a revision")
 
     def _resolve_quote(self, quote: Optional[str], quote_hash: Optional[str]):
-        """Return ``(quote, quote_hash)``; an empty quote is not turned into evidence (§3.3)."""
+        """Return ``(quote, quote_hash)``; an empty quote is not turned into evidence (§3.3).
+
+        A supplied ``quote_hash`` is always shape-checked first; when a ``quote``
+        is also supplied the digest must match the UTF-8 SHA-256 of that exact
+        text (no normalisation, stripping or re-encoding is applied).
+        """
+        if quote_hash is not None:
+            _validate_quote_hash(quote_hash)
         if quote:
             computed = _quote_hash(quote)
             if quote_hash is not None and quote_hash != computed:
                 raise ValidationException("quote_hash does not match quote", {"quote_hash": quote_hash})
             return quote, computed
-        return None, (quote_hash or None)
+        return None, quote_hash
 
     @staticmethod
     def _natural_key(
