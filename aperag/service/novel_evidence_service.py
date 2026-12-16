@@ -193,13 +193,15 @@ class NovelEvidenceService:
 
         A supplied ``quote_hash`` is always shape-checked first; when a ``quote``
         is also supplied the digest must match the UTF-8 SHA-256 of that exact
-        text (no normalisation, stripping or re-encoding is applied).
+        text (no normalisation, stripping or re-encoding is applied). Hex digests
+        are case-insensitive, so the comparison ignores letter case and the
+        canonical lower-case digest is what gets persisted.
         """
         if quote_hash is not None:
             _validate_quote_hash(quote_hash)
         if quote:
             computed = _quote_hash(quote)
-            if quote_hash is not None and quote_hash != computed:
+            if quote_hash is not None and quote_hash.lower() != computed.lower():
                 raise ValidationException("quote_hash does not match quote", {"quote_hash": quote_hash})
             return quote, computed
         return None, quote_hash

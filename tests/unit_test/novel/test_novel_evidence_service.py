@@ -449,7 +449,11 @@ async def test_create_accepts_lowercase_quote_hash_anchor_without_quote(
 
 
 async def test_create_accepts_uppercase_quote_hash_anchor(evidence_service, project_service, repo, novel_session):
-    """Hex digits are case-insensitive: an upper-case digest is a valid anchor."""
+    """Hex digits are case-insensitive: an upper-case digest is a valid anchor.
+
+    A hash-only anchor has no quote to re-derive the digest from, so the stored
+    value keeps the caller's text (existing behaviour).
+    """
     project, _ = await _make_project(project_service, novel_session)
     chapter, revision = await _make_chapter_and_revision(repo, project.id)
     upper = _DIGEST.upper()
@@ -460,6 +464,86 @@ async def test_create_accepts_uppercase_quote_hash_anchor(evidence_service, proj
 
     assert evidence.quote is None
     assert evidence.quote_hash == upper
+
+
+async def test_create_accepts_uppercase_quote_hash_with_matching_quote(
+    evidence_service, project_service, repo, novel_session
+):
+    """A hex digest is case-insensitive: an upper-case digest matches the quote."""
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    evidence = await evidence_service.create_evidence(
+        project.id,
+        "user1",
+        chapter_id=chapter.id,
+        revision_id=revision.id,
+        quote="A quote",
+        quote_hash=_DIGEST.upper(),
+    )
+
+    assert evidence.quote == "A quote"
+    assert evidence.quote_hash == _DIGEST
+
+
+async def test_create_accepts_lowercase_quote_hash_with_matching_quote(
+    evidence_service, project_service, repo, novel_session
+):
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+
+    evidence = await evidence_service.create_evidence(
+        project.id,
+        "user1",
+        chapter_id=chapter.id,
+        revision_id=revision.id,
+        quote="A quote",
+        quote_hash=_DIGEST,
+    )
+
+    assert evidence.quote == "A quote"
+    assert evidence.quote_hash == _DIGEST
+
+
+async def test_create_accepts_mixed_case_quote_hash_with_matching_quote(
+    evidence_service, project_service, repo, novel_session
+):
+    """Mixed-case digests hash-identify the same value and are stored canonically."""
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+    mixed = _DIGEST[:32].upper() + _DIGEST[32:]
+    assert mixed != _DIGEST and mixed != _DIGEST.upper()
+
+    evidence = await evidence_service.create_evidence(
+        project.id,
+        "user1",
+        chapter_id=chapter.id,
+        revision_id=revision.id,
+        quote="A quote",
+        quote_hash=mixed,
+    )
+
+    assert evidence.quote == "A quote"
+    assert evidence.quote_hash == _DIGEST
+
+
+async def test_create_rejects_uppercase_quote_hash_for_a_different_quote(
+    evidence_service, project_service, repo, novel_session
+):
+    project, _ = await _make_project(project_service, novel_session)
+    chapter, revision = await _make_chapter_and_revision(repo, project.id)
+    wrong = _quote_hash("another quote").upper()
+
+    with pytest.raises(ValidationException):
+        await evidence_service.create_evidence(
+            project.id,
+            "user1",
+            chapter_id=chapter.id,
+            revision_id=revision.id,
+            quote="A quote",
+            quote_hash=wrong,
+        )
+    assert await evidence_service.list_evidence(project.id, "user1", include_deleted=True) == []
 
 
 async def test_create_quote_hash_must_match_the_exact_quote_text(
