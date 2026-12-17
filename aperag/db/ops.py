@@ -56,6 +56,7 @@ from aperag.novel.repositories import (
     AsyncNovelEntityRepositoryMixin,
     AsyncNovelEvidenceRepositoryMixin,
     AsyncNovelImportJobRepositoryMixin,
+    AsyncNovelKnowledgeCandidateQueryRepositoryMixin,
     AsyncNovelKnowledgeInvalidationJobRepositoryMixin,
     AsyncNovelKnowledgeReviewRepositoryMixin,
     AsyncNovelProjectRepositoryMixin,
@@ -113,6 +114,7 @@ class AsyncDatabaseOps(
     AsyncNovelEntityMergeLogRepositoryMixin,
     AsyncNovelKnowledgeInvalidationJobRepositoryMixin,
     AsyncNovelKnowledgeReviewRepositoryMixin,
+    AsyncNovelKnowledgeCandidateQueryRepositoryMixin,
 ):
     pass
 

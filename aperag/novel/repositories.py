@@ -3593,3 +3593,274 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
             return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
 
         return await self.execute_with_transaction(_operation)
+
+
+# --------------------------------------------------------------------------- #
+# Candidate queries (M2.4.3)
+# --------------------------------------------------------------------------- #
+def _candidate_evidence_exists(
+    project_id: str,
+    link_model,
+    target_column,
+    *,
+    evidence_id: Optional[str] = None,
+    chapter_id: Optional[str] = None,
+    revision_id: Optional[str] = None,
+):
+    """``EXISTS`` a project-scoped evidence link matching the optional filters.
+
+    Used instead of a join so one candidate with several matching evidence rows
+    is still returned once (no ``DISTINCT`` and no count/list mismatch).
+    """
+    stmt = select(1).select_from(link_model)
+    conditions = [
+        link_model.project_id == project_id,
+        _correlated_target_condition(link_model, target_column),
+    ]
+    if evidence_id is not None:
+        conditions.append(link_model.evidence_id == evidence_id)
+    if chapter_id is not None or revision_id is not None:
+        stmt = stmt.join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == link_model.evidence_id)
+        conditions.extend(
+            [
+                knowledge.NovelEvidence.project_id == project_id,
+                knowledge.NovelEvidence.gmt_deleted.is_(None),
+            ]
+        )
+        if chapter_id is not None:
+            conditions.append(knowledge.NovelEvidence.chapter_id == chapter_id)
+        if revision_id is not None:
+            conditions.append(knowledge.NovelEvidence.revision_id == revision_id)
+    return exists(stmt.where(*conditions))
+
+
+def _correlated_target_condition(link_model, target_column):
+    """Correlate the link table with the outer candidate row.
+
+    ``target_column`` is the outer model column (e.g. ``NovelEntity.id``);
+    the link column is derived from the link table name.
+    """
+    table = link_model.__table__
+    if "entity_id" in table.c:
+        return table.c.entity_id == target_column
+    if "alias_id" in table.c:
+        return table.c.alias_id == target_column
+    return table.c.relationship_id == target_column
+
+
+class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
+    """Read-only candidate queries and evidence summaries (M2.4.3).
+
+    Every method is scoped by ``project_id``; ownership is resolved by the
+    service layer. Filters are optional and composable: ``review_status`` on the
+    candidate, and an evidence-link ``EXISTS`` for ``chapter_id`` /
+    ``revision_id`` / ``evidence_id``. Ordering is ``gmt_created ASC, id ASC`` so
+    pagination is stable even when timestamps collide.
+    """
+
+    async def query_novel_entity_candidates(
+        self,
+        project_id: str,
+        *,
+        review_status: Optional[knowledge.KnowledgeReviewStatus] = None,
+        evidence_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
+        revision_id: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelEntity], int]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelEntity.project_id == project_id,
+                knowledge.NovelEntity.gmt_deleted.is_(None),
+            ]
+            if review_status is not None:
+                conditions.append(knowledge.NovelEntity.review_status == review_status)
+            if evidence_id is not None or chapter_id is not None or revision_id is not None:
+                conditions.append(
+                    _candidate_evidence_exists(
+                        project_id,
+                        knowledge.NovelEntityEvidence,
+                        knowledge.NovelEntity.id,
+                        evidence_id=evidence_id,
+                        chapter_id=chapter_id,
+                        revision_id=revision_id,
+                    )
+                )
+            total = await session.scalar(select(func.count(knowledge.NovelEntity.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelEntity)
+                .where(*conditions)
+                .order_by(knowledge.NovelEntity.gmt_created.asc(), knowledge.NovelEntity.id.asc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def query_novel_entity_alias_candidates(
+        self,
+        project_id: str,
+        *,
+        review_status: Optional[knowledge.KnowledgeReviewStatus] = None,
+        evidence_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
+        revision_id: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelEntityAlias], int]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelEntityAlias.project_id == project_id,
+                knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+            ]
+            if review_status is not None:
+                conditions.append(knowledge.NovelEntityAlias.review_status == review_status)
+            if evidence_id is not None or chapter_id is not None or revision_id is not None:
+                conditions.append(
+                    _candidate_evidence_exists(
+                        project_id,
+                        knowledge.NovelEntityAliasEvidence,
+                        knowledge.NovelEntityAlias.id,
+                        evidence_id=evidence_id,
+                        chapter_id=chapter_id,
+                        revision_id=revision_id,
+                    )
+                )
+            total = await session.scalar(select(func.count(knowledge.NovelEntityAlias.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelEntityAlias)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelEntityAlias.gmt_created.asc(),
+                    knowledge.NovelEntityAlias.id.asc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def query_novel_relationship_candidates(
+        self,
+        project_id: str,
+        *,
+        review_status: Optional[knowledge.KnowledgeReviewStatus] = None,
+        evidence_id: Optional[str] = None,
+        chapter_id: Optional[str] = None,
+        revision_id: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelRelationship], int]:
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelRelationship.project_id == project_id,
+                knowledge.NovelRelationship.gmt_deleted.is_(None),
+            ]
+            if review_status is not None:
+                conditions.append(knowledge.NovelRelationship.review_status == review_status)
+            if evidence_id is not None or chapter_id is not None or revision_id is not None:
+                conditions.append(
+                    _candidate_evidence_exists(
+                        project_id,
+                        knowledge.NovelRelationshipEvidence,
+                        knowledge.NovelRelationship.id,
+                        evidence_id=evidence_id,
+                        chapter_id=chapter_id,
+                        revision_id=revision_id,
+                    )
+                )
+            total = await session.scalar(select(func.count(knowledge.NovelRelationship.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelRelationship)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelRelationship.gmt_created.asc(),
+                    knowledge.NovelRelationship.id.asc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def list_novel_entities_by_ids(self, project_id: str, entity_ids: List[str]) -> List[knowledge.NovelEntity]:
+        """Batch entity lookup used to resolve relationship / alias endpoints."""
+        if not entity_ids:
+            return []
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntity).where(
+                    knowledge.NovelEntity.project_id == project_id,
+                    knowledge.NovelEntity.id.in_(entity_ids),
+                    knowledge.NovelEntity.gmt_deleted.is_(None),
+                )
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_novel_candidate_evidence_summaries(
+        self,
+        project_id: str,
+        link_model,
+        target_ids: List[str],
+    ) -> List[Dict[str, object]]:
+        """Batch-load the evidence summaries of many candidates in one query.
+
+        Returns one dict per (candidate, evidence) pair. The caller groups by
+        ``target_id``; this is what keeps the query count independent of the
+        number of candidates (no N+1).
+        """
+        if not target_ids:
+            return []
+
+        table = link_model.__table__
+        if "entity_id" in table.c:
+            target_column = table.c.entity_id
+        elif "alias_id" in table.c:
+            target_column = table.c.alias_id
+        else:
+            target_column = table.c.relationship_id
+
+        async def _query(session: AsyncSession):
+            stmt = (
+                select(
+                    target_column.label("target_id"),
+                    knowledge.NovelEvidence.id.label("evidence_id"),
+                    knowledge.NovelEvidence.chapter_id,
+                    knowledge.NovelEvidence.revision_id,
+                    knowledge.NovelEvidence.evidence_type,
+                    knowledge.NovelEvidence.analysis_source,
+                    knowledge.NovelEvidence.quote,
+                    knowledge.NovelEvidence.span_start,
+                    knowledge.NovelEvidence.span_end,
+                    knowledge.NovelEvidence.validity_status,
+                    table.c.link_type,
+                    NovelChapter.title.label("chapter_title"),
+                    ChapterRevision.revision_number,
+                )
+                .select_from(table)
+                .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == table.c.evidence_id)
+                .outerjoin(NovelChapter, NovelChapter.id == knowledge.NovelEvidence.chapter_id)
+                .outerjoin(ChapterRevision, ChapterRevision.id == knowledge.NovelEvidence.revision_id)
+                .where(
+                    table.c.project_id == project_id,
+                    target_column.in_(target_ids),
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                )
+                .order_by(
+                    target_column.asc(),
+                    knowledge.NovelEvidence.gmt_created.asc(),
+                    knowledge.NovelEvidence.id.asc(),
+                )
+            )
+            result = await session.execute(stmt)
+            return [dict(row._mapping) for row in result.all()]
+
+        return await self._execute_query(_query)
