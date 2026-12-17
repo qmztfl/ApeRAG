@@ -40,6 +40,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from sqlalchemy import CheckConstraint, create_engine
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
@@ -464,6 +465,176 @@ def _render_migration(module, func_name):
     module.op = Operations(context)
     getattr(module, func_name)()
     return buffer.getvalue()
+
+
+class _CapturingOperations:
+    """Record the DDL objects a migration's ``upgrade``/``downgrade`` creates.
+
+    The migration is executed against this stub instead of a database connection,
+    so the test never touches a database: it only compares *declarations*.
+    """
+
+    def __init__(self):
+        self.tables = {}
+        self.indexes = {}
+        self.added_unique_constraints = []
+
+    def f(self, name):
+        return name
+
+    def create_table(self, name, *args, **kwargs):
+        self.tables[name] = list(args)
+
+    def create_index(self, index_name, table_name, columns, unique=False, **kwargs):
+        self.indexes[(table_name, index_name)] = {
+            "columns": list(columns),
+            "unique": bool(unique),
+            "postgresql_where": kwargs.get("postgresql_where"),
+            "sqlite_where": kwargs.get("sqlite_where"),
+        }
+
+    def create_unique_constraint(self, name, table_name, columns, **kwargs):
+        self.added_unique_constraints.append((table_name, name, list(columns)))
+
+    # No-op DDL the knowledge migration does not need for this comparison.
+    def add_column(self, *args, **kwargs):
+        pass
+
+    def drop_index(self, *args, **kwargs):
+        pass
+
+    def drop_table(self, *args, **kwargs):
+        pass
+
+    def drop_constraint(self, *args, **kwargs):
+        pass
+
+
+def _capture_migration_schema():
+    module = _load_migration_module()
+    operations = _CapturingOperations()
+    module.op = operations
+    module.upgrade()
+    return operations
+
+
+def _constraint_columns(constraint):
+    """Local column names of a (possibly not-yet-bound) constraint/table arg."""
+    columns = [column.name for column in constraint.columns]
+    if columns:
+        return columns
+    return list(getattr(constraint, "_pending_colargs", None) or [])
+
+
+def _normalized(text):
+    return " ".join(str(text).replace("\n", " ").split()).replace('"', "")
+
+
+def _orm_foreign_keys(table):
+    return {
+        constraint.name: (
+            [element.parent.name for element in constraint.elements],
+            [str(element.target_fullname) for element in constraint.elements],
+            constraint.ondelete,
+        )
+        for constraint in table.foreign_key_constraints
+    }
+
+
+def _migration_foreign_keys(args):
+    return {
+        item.name: (
+            _constraint_columns(item),
+            [str(element.target_fullname) for element in item.elements],
+            item.ondelete,
+        )
+        for item in args
+        if isinstance(item, sa.ForeignKeyConstraint)
+    }
+
+
+def test_migration_column_and_constraint_parity_with_orm():
+    """6. The migration must declare exactly what the ORM models declare.
+
+    Column names / types / nullability, primary keys, named UNIQUE and CHECK
+    constraints, foreign keys (local columns, targets, ``ON DELETE``) and every
+    index (columns, uniqueness, partial-index predicates) are compared one by
+    one. Server-side defaults are deliberately out of scope: the migration adds
+    PostgreSQL ``server_default`` values while the ORM supplies the equivalent
+    values in Python (see the migration docstring), so only the DDL *shape* is
+    asserted here.
+    """
+    operations = _capture_migration_schema()
+    assert set(operations.tables) == KNOWLEDGE_TABLE_NAMES
+
+    for table_name in sorted(KNOWLEDGE_TABLE_NAMES):
+        orm_table = Base.metadata.tables[table_name]
+        declared = operations.tables[table_name]
+        orm_columns = {column.name: column for column in orm_table.columns}
+        declared_columns = {item.name: item for item in declared if isinstance(item, sa.Column)}
+
+        assert set(declared_columns) == set(orm_columns), f"{table_name}: column set differs"
+        for name, declared_column in declared_columns.items():
+            orm_column = orm_columns[name]
+            assert str(declared_column.type).lower() == str(orm_column.type).lower(), f"{table_name}.{name}: type"
+            assert declared_column.nullable == orm_column.nullable, f"{table_name}.{name}: nullable"
+
+        declared_pk = next(
+            (_constraint_columns(item) for item in declared if isinstance(item, sa.PrimaryKeyConstraint)), []
+        )
+        assert declared_pk == [column.name for column in orm_table.primary_key.columns], f"{table_name}: PK"
+
+        declared_unique = {
+            item.name: _constraint_columns(item) for item in declared if isinstance(item, sa.UniqueConstraint)
+        }
+        orm_unique = {
+            constraint.name: [column.name for column in constraint.columns]
+            for constraint in orm_table.constraints
+            if isinstance(constraint, sa.UniqueConstraint)
+        }
+        assert declared_unique == orm_unique, f"{table_name}: UNIQUE constraints"
+
+        declared_checks = {
+            item.name: _normalized(item.sqltext) for item in declared if isinstance(item, sa.CheckConstraint)
+        }
+        orm_checks = {
+            constraint.name: _normalized(constraint.sqltext)
+            for constraint in orm_table.constraints
+            if isinstance(constraint, sa.CheckConstraint)
+        }
+        assert declared_checks == orm_checks, f"{table_name}: CHECK constraints"
+
+        assert _migration_foreign_keys(declared) == _orm_foreign_keys(orm_table), f"{table_name}: foreign keys"
+
+        declared_indexes = {
+            name: spec for (owner, name), spec in operations.indexes.items() if owner == table_name
+        }
+        orm_indexes = {
+            index.name: {
+                "columns": [column.name for column in index.columns],
+                "unique": bool(index.unique),
+                "postgresql_where": index.dialect_options["postgresql"].get("where"),
+                "sqlite_where": index.dialect_options["sqlite"].get("where"),
+            }
+            for index in orm_table.indexes
+        }
+        assert set(declared_indexes) == set(orm_indexes), f"{table_name}: index names"
+        for name, declared_index in declared_indexes.items():
+            orm_index = orm_indexes[name]
+            assert declared_index["columns"] == orm_index["columns"], f"{table_name}.{name}: index columns"
+            assert declared_index["unique"] == orm_index["unique"], f"{table_name}.{name}: index uniqueness"
+            assert _normalized(declared_index["postgresql_where"]) == _normalized(
+                orm_index["postgresql_where"]
+            ), f"{table_name}.{name}: postgresql_where"
+            assert _normalized(declared_index["sqlite_where"]) == _normalized(
+                orm_index["sqlite_where"]
+            ), f"{table_name}.{name}: sqlite_where"
+
+    # The two composite UNIQUE keys the migration adds to the M1 tables.
+    assert operations.added_unique_constraints == [
+        ("novel_chapter", "uq_novel_chapter_id_project", ["id", "project_id"]),
+        ("chapter_revision", "uq_chapter_revision_id_chapter", ["id", "chapter_id"]),
+    ]
 
 
 def test_migration_revision_chain():

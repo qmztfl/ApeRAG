@@ -278,10 +278,13 @@ async def test_evidence_anchor_types_and_validity_transitions(repo):
     assert {span.id, version_quote.id} == {
         row.id for row in await repo.list_evidence_by_revision(project.id, revision.id)
     }
-    assert [row.id for row in await repo.list_evidence_by_chapter(project.id, chapter.id)] == [
+    # ``list_evidence_by_chapter`` orders by (gmt_created, id). The platform clock
+    # can give two back-to-back inserts the same timestamp (the id then breaks the
+    # tie arbitrarily), so the assertion must not depend on insertion order.
+    assert {row.id for row in await repo.list_evidence_by_chapter(project.id, chapter.id)} == {
         span.id,
         version_quote.id,
-    ]
+    }
     assert [row.id for row in await repo.list_evidence_by_document(project.id, "doc-level")] == [document_quote.id]
 
     assert await repo.mark_evidence_stale(span.id, project.id, "superseded")

@@ -1019,9 +1019,18 @@ class AsyncChapterRevisionRepositoryMixin(AsyncRepositoryProtocol):
 
 
 async def _create_row(repository, row):
+    """Insert one row in a savepoint so a constraint violation stays local.
+
+    The caller's transaction is *not* poisoned by an ``IntegrityError``: the
+    savepoint is rolled back and the error re-raised, so a service that
+    translates it into a business exception (for instance an ACTIVE-alias
+    conflict) can keep using the same session/transaction afterwards.
+    """
+
     async def _operation(session: AsyncSession):
-        session.add(row)
-        await session.flush()
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
         await session.refresh(row)
         return row
 
@@ -1056,11 +1065,15 @@ async def _update_scoped_row(repository, model, row_id: str, project_id: str, va
         row = result.scalars().first()
         if row is None:
             return None
-        for key, value in values.items():
-            setattr(row, key, value)
-        if hasattr(model, "gmt_updated"):
-            row.gmt_updated = utc_now()
-        await session.flush()
+        # The write runs in a savepoint for the same reason as ``_create_row``: a
+        # unique-constraint violation (e.g. renaming an alias onto an existing
+        # ACTIVE one) must not roll back — or poison — the caller's transaction.
+        async with session.begin_nested():
+            for key, value in values.items():
+                setattr(row, key, value)
+            if hasattr(model, "gmt_updated"):
+                row.gmt_updated = utc_now()
+            await session.flush()
         await session.refresh(row)
         return row
 

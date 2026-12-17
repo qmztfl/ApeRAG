@@ -105,12 +105,13 @@ class NovelEntityAliasService:
             raise ValidationException("alias_text is required")
         await self._require_entity_in_project(project_id, entity_id)
 
+        normalized_alias = normalize_name(alias_text)
         alias = NovelEntityAlias(
             project_id=project_id,
             entity_id=entity_id,
             alias_type=alias_type,
             alias_text=alias_text.strip(),
-            normalized_alias=normalize_name(alias_text),
+            normalized_alias=normalized_alias,
             description=description,
             context_hint=context_hint,
         )
@@ -118,7 +119,9 @@ class NovelEntityAliasService:
             return await self.db_ops.create_novel_entity_alias(alias)
         except IntegrityError as exc:
             # The ACTIVE (entity, normalized_alias, alias_type) unique index fired.
-            raise NovelEntityAliasConflictException(entity_id, alias.normalized_alias) from exc
+            # ``normalized_alias`` is a local (never read back from the rolled-back
+            # instance), so building the error cannot trigger lazy IO.
+            raise NovelEntityAliasConflictException(entity_id, normalized_alias) from exc
 
     async def update_alias(
         self,
@@ -155,11 +158,17 @@ class NovelEntityAliasService:
         if not values:
             return alias
 
+        # Captured before the write: a failed flush expires the row, so the error
+        # path must not read attributes back from it (that would be lazy IO on a
+        # rolled-back instance).
+        entity_id = alias.entity_id
+        existing_normalized = alias.normalized_alias
         try:
             updated = await self.db_ops.update_novel_entity_alias(alias_id, alias.project_id, values)
         except IntegrityError as exc:
-            normalized = values.get("normalized_alias", alias.normalized_alias)
-            raise NovelEntityAliasConflictException(alias.entity_id, normalized) from exc
+            raise NovelEntityAliasConflictException(
+                entity_id, values.get("normalized_alias", existing_normalized)
+            ) from exc
         if updated is None:
             raise NovelEntityAliasNotFoundException(alias_id)
         return updated

@@ -257,6 +257,27 @@ async def test_entity_update_and_soft_delete_keeps_history(project_service, enti
     assert stored is not None and stored.gmt_deleted is not None
 
 
+async def test_entity_list_filters_by_type_and_review_status(project_service, entity_service):
+    project = await _make_project(project_service)
+    alice = await _make_entity(entity_service, project.id, name="Alice")
+    bob = await _make_entity(entity_service, project.id, name="Bob", entity_type=NovelEntityType.LOCATION)
+    await entity_service.update_entity(bob.id, "user1", review_status=KnowledgeReviewStatus.CONFIRMED)
+
+    characters = await entity_service.list_entities_by_type(project.id, "user1", NovelEntityType.CHARACTER)
+    assert [row.id for row in characters] == [alice.id]
+    confirmed = await entity_service.list_entities_by_review_status(
+        project.id, "user1", KnowledgeReviewStatus.CONFIRMED
+    )
+    assert [row.id for row in confirmed] == [bob.id]
+
+    with pytest.raises(ValidationException):
+        await entity_service.list_entities_by_type(project.id, "user1", "CHARACTER")
+    with pytest.raises(ValidationException):
+        await entity_service.list_entities_by_review_status(project.id, "user1", "CONFIRMED")
+    with pytest.raises(NovelProjectNotFoundException):
+        await entity_service.list_entities_by_type(project.id, "user2", NovelEntityType.CHARACTER)
+
+
 # --------------------------------------------------------------------------- #
 # EntityAlias service
 # --------------------------------------------------------------------------- #
@@ -297,7 +318,7 @@ async def test_alias_requires_entity_in_same_project(project_service, entity_ser
 async def test_alias_active_uniqueness_conflict_is_reported(project_service, entity_service, alias_service):
     project = await _make_project(project_service)
     entity = await _make_entity(entity_service, project.id)
-    await alias_service.create_alias(
+    original = await alias_service.create_alias(
         project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="The Fox"
     )
 
@@ -307,6 +328,13 @@ async def test_alias_active_uniqueness_conflict_is_reported(project_service, ent
         await alias_service.create_alias(
             project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="THE FOX"
         )
+
+    # The rejected insert must not poison the shared session/transaction: the
+    # caller can keep working and create a non-conflicting alias.
+    retried = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="The Vixen"
+    )
+    assert {row.id for row in await alias_service.list_aliases(project.id, "user1")} == {original.id, retried.id}
 
 
 async def test_alias_supersede_is_idempotent_and_keeps_history(project_service, entity_service, alias_service):
@@ -445,6 +473,46 @@ async def test_alias_soft_delete_and_cross_project_rejected(project_service, ent
     await alias_service.delete_alias(alias.id, "user1")
     with pytest.raises(NovelEntityAliasNotFoundException):
         await alias_service.get_alias(alias.id, "user1")
+
+
+async def test_alias_update_renormalizes_and_rejects_duplicates(project_service, entity_service, alias_service):
+    project = await _make_project(project_service)
+    entity = await _make_entity(entity_service, project.id)
+    other_entity = await _make_entity(entity_service, project.id, name="Bob")
+
+    alias = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="The Fox"
+    )
+    duplicate = await alias_service.create_alias(
+        project.id, "user1", entity_id=entity.id, alias_type=EntityAliasType.ALIAS, alias_text="Vixen"
+    )
+
+    updated = await alias_service.update_alias(alias.id, "user1", alias_text="  《Little Fox》 ")
+    assert updated.alias_text == "《Little Fox》"
+    assert updated.normalized_alias == "little fox"
+    assert updated.entity_id == entity.id  # the owning entity never changes
+
+    # The ACTIVE uniqueness key is (entity_id, normalized_alias, alias_type): only
+    # a rename inside the same entity *and* type collides.
+    with pytest.raises(NovelEntityAliasConflictException):
+        await alias_service.update_alias(duplicate.id, "user1", alias_text="Little Fox")
+
+    # Changing the type is a plain update once the normalized text is unique.
+    re_typed = await alias_service.update_alias(alias.id, "user1", alias_type=EntityAliasType.NICKNAME)
+    assert re_typed.alias_type == EntityAliasType.NICKNAME
+
+    # A different entity may hold the same alias text.
+    foreign = await alias_service.create_alias(
+        project.id, "user1", entity_id=other_entity.id, alias_type=EntityAliasType.ALIAS, alias_text="Vixen"
+    )
+    assert foreign.normalized_alias == "vixen"
+
+    # No-op update returns the row untouched, and a foreign owner cannot update it.
+    assert (await alias_service.update_alias(alias.id, "user1")).id == alias.id
+    with pytest.raises(NovelProjectNotFoundException):
+        await alias_service.update_alias(alias.id, "user2", description="nope")
+    with pytest.raises(ValidationException):
+        await alias_service.update_alias(alias.id, "user1", alias_text="   ")
 
 
 # --------------------------------------------------------------------------- #
@@ -811,3 +879,26 @@ async def test_relationship_failed_supersede_leaves_no_half_product(
     assert (await relationship_service.get_relationship(old.id, "user1")).state == AssertionState.ACTIVE
     active = await relationship_service.list_relationships_by_entity(project.id, "user1", alice.id, active_only=True)
     assert [r.id for r in active] == [old.id]
+
+
+async def test_relationship_delete_is_scoped_and_idempotent(project_service, entity_service, relationship_service):
+    project = await _make_project(project_service)
+    alice = await _make_entity(entity_service, project.id, name="Alice")
+    bob = await _make_entity(entity_service, project.id, name="Bob")
+    relationship = await relationship_service.create_relationship(
+        project.id, "user1", relationship_type="ALLY", source_entity_id=alice.id, target_entity_id=bob.id
+    )
+
+    with pytest.raises(NovelProjectNotFoundException):
+        await relationship_service.delete_relationship(relationship.id, "user2")
+
+    await relationship_service.delete_relationship(relationship.id, "user1")
+    with pytest.raises(NovelRelationshipNotFoundException):
+        await relationship_service.get_relationship(relationship.id, "user1")
+    with pytest.raises(NovelRelationshipNotFoundException):
+        await relationship_service.delete_relationship(relationship.id, "user1")
+
+    # The assertion is only soft deleted: history stays readable when asked for.
+    history = await relationship_service.list_relationships(project.id, "user1", include_deleted=True)
+    assert [row.id for row in history] == [relationship.id]
+    assert await relationship_service.list_relationships(project.id, "user1") == []
