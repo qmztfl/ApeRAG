@@ -44,7 +44,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -3314,5 +3314,282 @@ class AsyncNovelImportJobRepositoryMixin(AsyncRepositoryProtocol):
             await session.flush()
             await session.refresh(job)
             return job
+
+        return await self.execute_with_transaction(_operation)
+
+
+# --------------------------------------------------------------------------- #
+# Candidate review writes (M2.4.2)
+# --------------------------------------------------------------------------- #
+REVIEW_WRITE_UPDATED = "updated"
+REVIEW_WRITE_NOT_FOUND = "not_found"
+REVIEW_WRITE_STATE_CONFLICT = "state_conflict"
+REVIEW_WRITE_VERSION_CONFLICT = "version_conflict"
+REVIEW_WRITE_EVIDENCE_MISSING = "evidence_missing"
+REVIEW_WRITE_ENDPOINT_CONFLICT = "endpoint_conflict"
+REVIEW_WRITE_UNIQUE_CONFLICT = "unique_conflict"
+
+
+@dataclass
+class ReviewWriteResult:
+    """Outcome of an atomic candidate review write.
+
+    ``status`` is one of the ``REVIEW_WRITE_*`` constants. ``row`` is the
+    re-read row for every outcome except ``not_found``; for a conflict it shows
+    the state that caused the rejection. Nothing is written for any
+    non-``updated`` outcome.
+    """
+
+    status: str
+    row: Optional[object] = None
+
+
+def _valid_evidence_exists(project_id: str, link_model, target_column, target_expression):
+    """``EXISTS`` a live VALID evidence row linked to the reviewed row.
+
+    Evaluated inside the same ``UPDATE`` statement as the state transition, so a
+    concurrent invalidation can never slip between "evidence looks valid" and
+    "candidate is confirmed".
+    """
+    return exists(
+        select(1)
+        .select_from(link_model)
+        .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == link_model.evidence_id)
+        .where(
+            target_column == target_expression,
+            link_model.project_id == project_id,
+            knowledge.NovelEvidence.project_id == project_id,
+            knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+            knowledge.NovelEvidence.gmt_deleted.is_(None),
+        )
+    )
+
+
+def _confirmed_entity_exists(project_id: str, entity_id_expression):
+    """``EXISTS`` a live CONFIRMED entity (used to fence alias/relationship confirms)."""
+    return exists(
+        select(1)
+        .select_from(knowledge.NovelEntity)
+        .where(
+            knowledge.NovelEntity.id == entity_id_expression,
+            knowledge.NovelEntity.project_id == project_id,
+            knowledge.NovelEntity.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+            knowledge.NovelEntity.gmt_deleted.is_(None),
+        )
+    )
+
+
+async def _reload_review_row(session: AsyncSession, model, row_id: str, project_id: str):
+    result = await session.execute(
+        select(model)
+        .where(model.id == row_id, model.project_id == project_id)
+        .execution_options(populate_existing=True)
+    )
+    return result.scalars().first()
+
+
+class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
+    """Atomic, compare-and-swap candidate review writes.
+
+    Every method applies the field changes, the review status, the audit fields
+    and the ``row_version`` bump in **one** conditional ``UPDATE``:
+
+    - ``review_status = 'CANDIDATE'`` (only a candidate may be reviewed);
+    - ``row_version = expected_row_version`` (optimistic concurrency);
+    - for a confirm, ``EXISTS`` a VALID evidence link and, for alias /
+      relationship, an ``EXISTS`` CONFIRMED owning entity / endpoints, so the
+      evidence and ownership checks are part of the same statement.
+
+    A zero-row result is classified by re-reading the row. The update runs in a
+    savepoint, so a uniqueness violation (alias text collision) leaves the
+    caller's transaction usable.
+    """
+
+    async def review_novel_entity_atomic(
+        self,
+        project_id: str,
+        entity_id: str,
+        *,
+        review_status,
+        expected_row_version: int,
+        reviewed_by: Optional[str] = None,
+        reviewed_at=None,
+        review_note: Optional[str] = None,
+        changes: Optional[Dict[str, object]] = None,
+    ) -> ReviewWriteResult:
+        values: Dict[str, object] = dict(changes or {})
+        values.update(
+            review_status=review_status,
+            reviewed_by=reviewed_by,
+            reviewed_at=reviewed_at,
+            review_note=review_note,
+            row_version=knowledge.NovelEntity.row_version + 1,
+            gmt_updated=utc_now(),
+        )
+        conditions = [
+            knowledge.NovelEntity.id == entity_id,
+            knowledge.NovelEntity.project_id == project_id,
+            knowledge.NovelEntity.gmt_deleted.is_(None),
+            knowledge.NovelEntity.review_status == knowledge.KnowledgeReviewStatus.CANDIDATE,
+            knowledge.NovelEntity.row_version == expected_row_version,
+        ]
+        if review_status == knowledge.KnowledgeReviewStatus.CONFIRMED:
+            conditions.append(
+                _valid_evidence_exists(
+                    project_id,
+                    knowledge.NovelEntityEvidence,
+                    knowledge.NovelEntityEvidence.entity_id,
+                    knowledge.NovelEntity.id,
+                )
+            )
+
+        async def _operation(session: AsyncSession):
+            # Entity review never touches a unique constraint, so the update can
+            # join the caller's transaction directly (no savepoint).
+            result = await session.execute(update(knowledge.NovelEntity).where(*conditions).values(**values))
+            row = await _reload_review_row(session, knowledge.NovelEntity, entity_id, project_id)
+            if (result.rowcount or 0) == 1 and row is not None:
+                return ReviewWriteResult(REVIEW_WRITE_UPDATED, row)
+            if row is None:
+                return ReviewWriteResult(REVIEW_WRITE_NOT_FOUND)
+            if row.row_version != expected_row_version:
+                return ReviewWriteResult(REVIEW_WRITE_VERSION_CONFLICT, row)
+            if row.review_status != knowledge.KnowledgeReviewStatus.CANDIDATE:
+                return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
+            if review_status == knowledge.KnowledgeReviewStatus.CONFIRMED:
+                return ReviewWriteResult(REVIEW_WRITE_EVIDENCE_MISSING, row)
+            return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
+
+        return await self.execute_with_transaction(_operation)
+
+    async def review_novel_entity_alias_atomic(
+        self,
+        project_id: str,
+        alias_id: str,
+        *,
+        review_status,
+        expected_row_version: int,
+        changes: Optional[Dict[str, object]] = None,
+    ) -> ReviewWriteResult:
+        values: Dict[str, object] = dict(changes or {})
+        values.update(
+            review_status=review_status,
+            row_version=knowledge.NovelEntityAlias.row_version + 1,
+            gmt_updated=utc_now(),
+        )
+        conditions = [
+            knowledge.NovelEntityAlias.id == alias_id,
+            knowledge.NovelEntityAlias.project_id == project_id,
+            knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+            knowledge.NovelEntityAlias.review_status == knowledge.KnowledgeReviewStatus.CANDIDATE,
+            knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+            knowledge.NovelEntityAlias.row_version == expected_row_version,
+        ]
+        if review_status == knowledge.KnowledgeReviewStatus.CONFIRMED:
+            conditions.append(_confirmed_entity_exists(project_id, knowledge.NovelEntityAlias.entity_id))
+            conditions.append(
+                _valid_evidence_exists(
+                    project_id,
+                    knowledge.NovelEntityAliasEvidence,
+                    knowledge.NovelEntityAliasEvidence.alias_id,
+                    knowledge.NovelEntityAlias.id,
+                )
+            )
+
+        async def _operation(session: AsyncSession):
+            try:
+                async with session.begin_nested():
+                    result = await session.execute(
+                        update(knowledge.NovelEntityAlias).where(*conditions).values(**values)
+                    )
+            except IntegrityError:
+                # ACTIVE (entity, normalized_alias, alias_type) uniqueness. The
+                # savepoint keeps the outer transaction (and session) usable.
+                return ReviewWriteResult(REVIEW_WRITE_UNIQUE_CONFLICT)
+            row = await _reload_review_row(session, knowledge.NovelEntityAlias, alias_id, project_id)
+            if (result.rowcount or 0) == 1 and row is not None:
+                return ReviewWriteResult(REVIEW_WRITE_UPDATED, row)
+            if row is None:
+                return ReviewWriteResult(REVIEW_WRITE_NOT_FOUND)
+            if row.row_version != expected_row_version:
+                return ReviewWriteResult(REVIEW_WRITE_VERSION_CONFLICT, row)
+            if (
+                row.review_status != knowledge.KnowledgeReviewStatus.CANDIDATE
+                or row.state != knowledge.AssertionState.ACTIVE
+            ):
+                return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
+            if review_status == knowledge.KnowledgeReviewStatus.CONFIRMED:
+                owning_entity = await session.get(knowledge.NovelEntity, row.entity_id)
+                if (
+                    owning_entity is None
+                    or owning_entity.gmt_deleted is not None
+                    or owning_entity.review_status != knowledge.KnowledgeReviewStatus.CONFIRMED
+                ):
+                    return ReviewWriteResult(REVIEW_WRITE_ENDPOINT_CONFLICT, row)
+                return ReviewWriteResult(REVIEW_WRITE_EVIDENCE_MISSING, row)
+            return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
+
+        return await self.execute_with_transaction(_operation)
+
+    async def review_novel_relationship_atomic(
+        self,
+        project_id: str,
+        relationship_id: str,
+        *,
+        review_status,
+        expected_row_version: int,
+        changes: Optional[Dict[str, object]] = None,
+    ) -> ReviewWriteResult:
+        values: Dict[str, object] = dict(changes or {})
+        values.update(
+            review_status=review_status,
+            row_version=knowledge.NovelRelationship.row_version + 1,
+            gmt_updated=utc_now(),
+        )
+        conditions = [
+            knowledge.NovelRelationship.id == relationship_id,
+            knowledge.NovelRelationship.project_id == project_id,
+            knowledge.NovelRelationship.gmt_deleted.is_(None),
+            knowledge.NovelRelationship.review_status == knowledge.KnowledgeReviewStatus.CANDIDATE,
+            knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+            knowledge.NovelRelationship.row_version == expected_row_version,
+        ]
+        if review_status == knowledge.KnowledgeReviewStatus.CONFIRMED:
+            conditions.append(_confirmed_entity_exists(project_id, knowledge.NovelRelationship.source_entity_id))
+            conditions.append(_confirmed_entity_exists(project_id, knowledge.NovelRelationship.target_entity_id))
+            conditions.append(
+                _valid_evidence_exists(
+                    project_id,
+                    knowledge.NovelRelationshipEvidence,
+                    knowledge.NovelRelationshipEvidence.relationship_id,
+                    knowledge.NovelRelationship.id,
+                )
+            )
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(update(knowledge.NovelRelationship).where(*conditions).values(**values))
+            row = await _reload_review_row(session, knowledge.NovelRelationship, relationship_id, project_id)
+            if (result.rowcount or 0) == 1 and row is not None:
+                return ReviewWriteResult(REVIEW_WRITE_UPDATED, row)
+            if row is None:
+                return ReviewWriteResult(REVIEW_WRITE_NOT_FOUND)
+            if row.row_version != expected_row_version:
+                return ReviewWriteResult(REVIEW_WRITE_VERSION_CONFLICT, row)
+            if (
+                row.review_status != knowledge.KnowledgeReviewStatus.CANDIDATE
+                or row.state != knowledge.AssertionState.ACTIVE
+            ):
+                return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
+            if review_status == knowledge.KnowledgeReviewStatus.CONFIRMED:
+                for endpoint_id in (row.source_entity_id, row.target_entity_id):
+                    endpoint = await session.get(knowledge.NovelEntity, endpoint_id)
+                    if (
+                        endpoint is None
+                        or endpoint.gmt_deleted is not None
+                        or endpoint.review_status != knowledge.KnowledgeReviewStatus.CONFIRMED
+                    ):
+                        return ReviewWriteResult(REVIEW_WRITE_ENDPOINT_CONFLICT, row)
+                return ReviewWriteResult(REVIEW_WRITE_EVIDENCE_MISSING, row)
+            return ReviewWriteResult(REVIEW_WRITE_STATE_CONFLICT, row)
 
         return await self.execute_with_transaction(_operation)

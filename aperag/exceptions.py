@@ -110,6 +110,7 @@ class ErrorCode(Enum):
     NOVEL_ENTITY_MERGE_CONFLICT = ("NOVEL_ENTITY_MERGE_CONFLICT", 2218, HTTPStatus.CONFLICT)
     NOVEL_ENTITY_TYPE_MISMATCH = ("NOVEL_ENTITY_TYPE_MISMATCH", 2219, HTTPStatus.BAD_REQUEST)
     NOVEL_INVALIDATION_JOB_NOT_FOUND = ("NOVEL_INVALIDATION_JOB_NOT_FOUND", 2220, HTTPStatus.NOT_FOUND)
+    NOVEL_REVIEW_CONFLICT = ("NOVEL_REVIEW_CONFLICT", 2221, HTTPStatus.CONFLICT)
 
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
@@ -547,6 +548,18 @@ class NovelInvalidationJobNotFoundException(BusinessException):
         if job_id:
             message += f": {job_id}"
         super().__init__(ErrorCode.NOVEL_INVALIDATION_JOB_NOT_FOUND, message, {"job_id": job_id})
+
+
+class NovelReviewConflictException(BusinessException):
+    """A knowledge candidate review transition is not allowed in the current state.
+
+    Covers a non-``CANDIDATE`` row (repeated / illegal transition) and an
+    optimistic-lock ``row_version`` mismatch (a concurrent review won the race).
+    The state was not changed by the rejected call.
+    """
+
+    def __init__(self, message: str, details: Dict[str, Any] = None):
+        super().__init__(ErrorCode.NOVEL_REVIEW_CONFLICT, message, details)
 
 
 # Convenience functions for common exceptions
