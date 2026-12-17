@@ -2614,9 +2614,24 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
         target_revision_id: str,
         base_revision_id: Optional[str],
     ) -> knowledge.NovelKnowledgeInvalidationJob:
-        """Idempotently enqueue in the caller's transaction when a session is injected."""
+        """Idempotently enqueue in the caller's transaction when a session is injected.
+
+        ``base_revision_id`` must be the target revision's own
+        ``ChapterRevision.base_revision_id``. The relation is re-checked here so
+        that a caller bypassing the service cannot persist a job whose scope
+        would be computed from a foreign base revision.
+        """
 
         async def _operation(session: AsyncSession):
+            target_base_revision_id = await session.scalar(
+                select(ChapterRevision.base_revision_id).where(ChapterRevision.id == target_revision_id)
+            )
+            if target_base_revision_id != base_revision_id:
+                raise ValueError(
+                    f"base_revision_id {base_revision_id!r} is not the direct base of "
+                    f"target revision {target_revision_id!r}"
+                )
+
             active_statuses = [
                 knowledge.InvalidationJobStatus.PENDING,
                 knowledge.InvalidationJobStatus.RUNNING,

@@ -293,6 +293,91 @@ async def test_enqueue_validates_chapter_and_revision_arguments(service, project
     assert await service.list_jobs(other_project.id, USER) == []
 
 
+async def test_enqueue_enforces_the_direct_base_revision_relation(service, project_service, db_ops):
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(db_ops, project.id)
+    r1 = await _make_revision(db_ops, chapter.id, 1)
+    r2 = await _make_revision(db_ops, chapter.id, 2, base_revision_id=r1.id)
+    r3 = await _make_revision(db_ops, chapter.id, 3, base_revision_id=r2.id)
+    await _promote_current(db_ops, chapter, r3)
+
+    # The direct relation is accepted and stays idempotent.
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=r3.id, base_revision_id=r2.id
+    )
+    assert job.base_revision_id == r2.id
+    repeated = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=r3.id, base_revision_id=r2.id
+    )
+    assert repeated.id == job.id
+
+    claim = await service.claim_job(job.id)
+    claim_token = claim.lease_token
+    jobs_before = [row.id for row in await service.list_jobs(project.id, USER)]
+
+    # r3 replaced r2, so an older sibling (r1) is not a valid base.
+    with pytest.raises(NovelInvalidOperationException) as mismatch:
+        await service.enqueue_invalidation(
+            project.id, USER, chapter_id=chapter.id, target_revision_id=r3.id, base_revision_id=r1.id
+        )
+    assert "direct base revision" in str(mismatch.value)
+    assert mismatch.value.details["expected_base_revision_id"] == r2.id
+    assert mismatch.value.details["base_revision_id"] == r1.id
+
+    # A target that has a base must not be enqueued as if it were a first save.
+    with pytest.raises(NovelInvalidOperationException):
+        await service.enqueue_invalidation(project.id, USER, chapter_id=chapter.id, target_revision_id=r2.id)
+    # ...and a first save must not claim a base at all.
+    with pytest.raises(NovelInvalidOperationException) as first_save:
+        await service.enqueue_invalidation(
+            project.id, USER, chapter_id=chapter.id, target_revision_id=r1.id, base_revision_id=r2.id
+        )
+    assert first_save.value.details["expected_base_revision_id"] is None
+
+    # A rejected enqueue never inserts a job nor touches the leased one.
+    assert [row.id for row in await service.list_jobs(project.id, USER)] == jobs_before
+    stored_job = await service.get_job(job.id, USER)
+    assert stored_job.status == InvalidationJobStatus.RUNNING
+    assert stored_job.attempt_count == 1
+    assert stored_job.lease_token == claim_token
+    # Replaying the valid request still returns the same leased job.
+    assert (
+        await service.enqueue_invalidation(
+            project.id, USER, chapter_id=chapter.id, target_revision_id=r3.id, base_revision_id=r2.id
+        )
+    ).id == job.id
+
+    # A real first save is accepted with no base.
+    first_save_job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=r1.id
+    )
+    assert first_save_job.base_revision_id is None
+
+    # Project isolation is unaffected.
+    other_project = await _make_project(project_service)
+    assert await service.list_jobs(other_project.id, USER) == []
+
+
+async def test_repository_enqueue_rejects_a_mismatched_base_without_inserting(service, project_service, db_ops):
+    """The atomic enqueue is guarded too, so no caller can bypass the service check."""
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(db_ops, project.id)
+    r1 = await _make_revision(db_ops, chapter.id, 1)
+    r2 = await _make_revision(db_ops, chapter.id, 2, base_revision_id=r1.id)
+    r3 = await _make_revision(db_ops, chapter.id, 3, base_revision_id=r2.id)
+
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=r3.id, base_revision_id=r2.id
+    )
+
+    with pytest.raises(ValueError, match="not the direct base"):
+        await db_ops.enqueue_invalidation_job_atomic(project.id, chapter.id, r3.id, r1.id)
+    with pytest.raises(ValueError, match="not the direct base"):
+        await db_ops.enqueue_invalidation_job_atomic(project.id, chapter.id, r2.id, None)
+
+    assert [row.id for row in await service.list_jobs(project.id, USER)] == [job.id]
+
+
 # --------------------------------------------------------------------------- #
 # Claim
 # --------------------------------------------------------------------------- #

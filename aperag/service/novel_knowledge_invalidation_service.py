@@ -146,8 +146,10 @@ class NovelKnowledgeInvalidationService:
     ) -> NovelKnowledgeInvalidationJob:
         """Enqueue (or return the already active) invalidation job of one body change.
 
-        ``base_revision_id`` is the revision the save replaced (the chapter's
-        previous ``current_revision_id``, ``None`` on a first save). Repeating the
+        ``base_revision_id`` must be the *direct* base of ``target_revision_id``
+        (``ChapterRevision.base_revision_id``), and both must be ``None`` for a
+        chapter's first save: the invalidation scope is ``{base} ∪ ancestors(base)``,
+        so any other pairing would invalidate the wrong versions. Repeating the
         same ``(chapter_id, target_revision_id)`` returns the existing active job
         instead of inserting a duplicate.
         """
@@ -171,6 +173,21 @@ class NovelKnowledgeInvalidationService:
                     "base_revision_id must differ from target_revision_id",
                     {"chapter_id": chapter_id, "target_revision_id": target_revision_id},
                 )
+
+        # The scope is derived from the real revision chain, so the caller's base
+        # must be the target's own direct base — never an arbitrary older revision
+        # of the same chapter and never a base on a first save.
+        expected_base_revision_id = target_revision.base_revision_id
+        if base_revision_id != expected_base_revision_id:
+            raise NovelInvalidOperationException(
+                "base_revision_id must be the direct base revision of target_revision_id",
+                {
+                    "chapter_id": chapter_id,
+                    "target_revision_id": target_revision_id,
+                    "base_revision_id": base_revision_id,
+                    "expected_base_revision_id": expected_base_revision_id,
+                },
+            )
 
         return await self.db_ops.enqueue_invalidation_job_atomic(
             project_id, chapter_id, target_revision_id, base_revision_id
