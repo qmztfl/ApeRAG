@@ -31,11 +31,14 @@ Two "rich" methods exist:
   must happen atomically to keep revision numbers concurrency safe;
 - :meth:`AsyncNovelEntityRepositoryMixin.merge_novel_entities_atomic`
   encapsulates the whole entity merge (lock, idempotency, knowledge migration
-  and audit log) in one transaction.
+  and audit log) in one transaction;
+- :meth:`AsyncNovelKnowledgeInvalidationJobRepositoryMixin.apply_invalidation_atomic`
+  encapsulates lease fencing, the invalidation scope walk, the evidence
+  downgrade, the knowledge recompute and the job completion in one transaction.
 """
 
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -48,7 +51,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aperag.db.models import Document, DocumentStatus
 from aperag.db.repositories.base import AsyncRepositoryProtocol
 from aperag.novel import knowledge_models as knowledge
-from aperag.novel.knowledge_resolution import build_relationship_assertion_key, normalize_story_time
+from aperag.novel.knowledge_resolution import (
+    build_relationship_assertion_key,
+    normalize_story_time,
+    resolve_superseded_revision_ids,
+)
 from aperag.novel.models import (
     ChapterRevision,
     DocumentSyncStatus,
@@ -167,6 +174,36 @@ class EntityMergeResult:
     relationships_retracted: int = 0
     entity_evidence_migrated: int = 0
     entity_evidence_kept: int = 0
+
+
+# --------------------------------------------------------------------------- #
+# Knowledge invalidation result
+# --------------------------------------------------------------------------- #
+
+INVALIDATION_APPLY_DONE = "done"
+INVALIDATION_APPLY_NOT_FOUND = "not_found"
+INVALIDATION_APPLY_LEASE_LOST = "lease_lost"
+
+
+@dataclass
+class InvalidationApplyResult:
+    """Outcome of :meth:`apply_invalidation_atomic`.
+
+    ``status`` is one of the ``INVALIDATION_APPLY_*`` constants. Only ``done``
+    carries a refreshed ``job`` and non-zero counters; ``not_found`` and
+    ``lease_lost`` mean *nothing* was written (the caller lost the lease or the
+    row vanished, so no knowledge state may be attributed to it).
+    """
+
+    status: str
+    job: Optional[knowledge.NovelKnowledgeInvalidationJob] = None
+    superseded_revision_ids: List[str] = field(default_factory=list)
+    evidence_marked_stale: int = 0
+    entities_recomputed: int = 0
+    entities_flagged_current: int = 0
+    entities_cleared: int = 0
+    aliases_in_scope: int = 0
+    relationships_in_scope: int = 0
 
 
 class AsyncNovelProjectRepositoryMixin(AsyncRepositoryProtocol):
@@ -836,6 +873,24 @@ class AsyncChapterRevisionRepositoryMixin(AsyncRepositoryProtocol):
         async def _query(session: AsyncSession):
             stmt = select(func.count(ChapterRevision.id)).where(ChapterRevision.chapter_id == chapter_id)
             return await session.scalar(stmt) or 0
+
+        return await self._execute_query(_query)
+
+    async def list_chapter_revisions_for_chain(self, chapter_id: str) -> List[ChapterRevision]:
+        """All revisions of one chapter, oldest first.
+
+        Revisions are append-only (never updated, never deleted), so this is the
+        complete input a ``base_revision_id`` chain walk needs.
+        """
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(ChapterRevision)
+                .where(ChapterRevision.chapter_id == chapter_id)
+                .order_by(ChapterRevision.revision_number.asc(), ChapterRevision.id.asc())
+                .execution_options(populate_existing=True)
+            )
+            return list(result.scalars().all())
 
         return await self._execute_query(_query)
 
@@ -2379,6 +2434,100 @@ class AsyncNovelEntityMergeLogRepositoryMixin(AsyncRepositoryProtocol):
         return await self._execute_query(_query)
 
 
+def _current_evidence_exists(project_id: str):
+    """``EXISTS`` expression: the entity still has VALID evidence on a live body.
+
+    "Current" follows the precise definition of §10.1 step 5: a ``VALID`` evidence
+    row whose ``revision_id`` is the *live* ``NovelChapter.current_revision_id``
+    of a non-deleted chapter of the same project. Document-level evidence (no
+    revision) can never anchor a current body version.
+    """
+    current_revision_ids = select(NovelChapter.current_revision_id).where(
+        NovelChapter.project_id == project_id,
+        NovelChapter.gmt_deleted.is_(None),
+        NovelChapter.current_revision_id.isnot(None),
+    )
+    return (
+        select(knowledge.NovelEntityEvidence.id)
+        .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == knowledge.NovelEntityEvidence.evidence_id)
+        .where(
+            knowledge.NovelEntityEvidence.entity_id == knowledge.NovelEntity.id,
+            knowledge.NovelEntityEvidence.project_id == project_id,
+            knowledge.NovelEvidence.project_id == project_id,
+            knowledge.NovelEvidence.gmt_deleted.is_(None),
+            knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+            knowledge.NovelEvidence.revision_id.in_(current_revision_ids),
+        )
+        .correlate(knowledge.NovelEntity)
+        .exists()
+    )
+
+
+async def _knowledge_ids_cited_by_chapter(session: AsyncSession, link_model, column_name: str, job) -> List[str]:
+    """Ids of the knowledge rows cited by *any* evidence of the job's chapter.
+
+    Read within the caller's transaction so the scope matches the rows the
+    invalidation updates. Evidence links are read, never written: the evidence
+    chain must stay intact.
+    """
+    column = getattr(link_model, column_name)
+    result = await session.execute(
+        select(column)
+        .select_from(link_model)
+        .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == link_model.evidence_id)
+        .where(
+            link_model.project_id == job.project_id,
+            knowledge.NovelEvidence.project_id == job.project_id,
+            knowledge.NovelEvidence.chapter_id == job.chapter_id,
+        )
+        .distinct()
+    )
+    return [row for row in result.scalars().all() if row]
+
+
+async def _recompute_entity_evidence_flags(session: AsyncSession, project_id: str, entity_ids, now) -> Tuple[int, int]:
+    """Recompute ``NovelEntity.has_current_evidence`` inside the caller's transaction.
+
+    Only the denormalised flag (and ``row_version``) changes: ``review_status``,
+    ``state``, merge pointers and every evidence link are left untouched, so a
+    ``MERGED`` entity can never come back as ``ACTIVE`` and a human
+    ``CONFIRMED`` / ``REJECTED`` decision survives a body revision. Rows already
+    holding the right value are not written, which makes repeated executions
+    idempotent. Returns ``(flagged, cleared)``.
+    """
+    ids = sorted({entity_id for entity_id in entity_ids if entity_id})
+    if not ids:
+        return 0, 0
+
+    has_current = _current_evidence_exists(project_id)
+    scoped = [
+        knowledge.NovelEntity.project_id == project_id,
+        knowledge.NovelEntity.id.in_(ids),
+        knowledge.NovelEntity.gmt_deleted.is_(None),
+    ]
+    flagged = await session.execute(
+        update(knowledge.NovelEntity)
+        .where(*scoped, knowledge.NovelEntity.has_current_evidence.is_(False), has_current)
+        .values(
+            has_current_evidence=True,
+            row_version=knowledge.NovelEntity.row_version + 1,
+            gmt_updated=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    cleared = await session.execute(
+        update(knowledge.NovelEntity)
+        .where(*scoped, knowledge.NovelEntity.has_current_evidence.is_(True), ~has_current)
+        .values(
+            has_current_evidence=False,
+            row_version=knowledge.NovelEntity.row_version + 1,
+            gmt_updated=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return (flagged.rowcount or 0), (cleared.rowcount or 0)
+
+
 class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol):
     async def create_invalidation_job(
         self, job: knowledge.NovelKnowledgeInvalidationJob
@@ -2700,6 +2849,336 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
                 .execution_options(populate_existing=True)
             )
             return list(result.scalars().all())
+
+        return await self.execute_with_transaction(_operation)
+
+    async def list_invalidation_jobs_by_project(
+        self,
+        project_id: str,
+        *,
+        status=None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[knowledge.NovelKnowledgeInvalidationJob]:
+        """List a project's invalidation jobs, newest first (task observability)."""
+
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelKnowledgeInvalidationJob.project_id == project_id]
+            if status is not None:
+                conditions.append(knowledge.NovelKnowledgeInvalidationJob.status == status)
+            stmt = (
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelKnowledgeInvalidationJob.gmt_created.desc(),
+                    knowledge.NovelKnowledgeInvalidationJob.id.desc(),
+                )
+            )
+            if offset:
+                stmt = stmt.offset(offset)
+            if limit is not None:
+                stmt = stmt.limit(limit)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def renew_invalidation_job_lease(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: int = 300,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Extend a live lease; the token *and* the unexpired lease are CAS conditions.
+
+        A lease that already expired is not renewable: the job may have been
+        reclaimed by another worker, and extending it would let the stale worker
+        overwrite the new one's result (fencing, §10.2).
+        """
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_token == lease_token,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_expires_at.isnot(None),
+                    knowledge.NovelKnowledgeInvalidationJob.lease_expires_at > now,
+                )
+                .values(
+                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            return (result.rowcount or 0) == 1
+
+        return await self.execute_with_transaction(_operation)
+
+    async def fail_invalidation_job_permanently(
+        self, job_id: str, lease_token: str, error: str, *, now: Optional[datetime] = None
+    ) -> bool:
+        """Fail a RUNNING job without scheduling another retry (unrecoverable error).
+
+        ``attempt_count`` is pinned to ``max_attempts`` in the same statement so
+        that both scan predicates (``attempt_count < max_attempts``) and
+        :meth:`claim_invalidation_job` reject the row: only an explicit manual
+        retry, which resets ``attempt_count``, may run it again.
+        """
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_token == lease_token,
+                )
+                .values(
+                    status=knowledge.InvalidationJobStatus.FAILED,
+                    attempt_count=knowledge.NovelKnowledgeInvalidationJob.max_attempts,
+                    last_error=error,
+                    next_retry_at=None,
+                    finished_at=now,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            return (result.rowcount or 0) == 1
+
+        return await self.execute_with_transaction(_operation)
+
+    async def retry_invalidation_job_atomic(
+        self, job_id: str, project_id: str, *, now: Optional[datetime] = None
+    ) -> Optional[knowledge.NovelKnowledgeInvalidationJob]:
+        """Requeue a ``FAILED`` job for exactly one more run (explicit manual retry).
+
+        Only ``FAILED`` is accepted and no row is inserted, so a manual retry can
+        never duplicate a job. ``attempt_count`` is reset (a ``FAILED`` row is
+        pinned at ``max_attempts``) and the lease is cleared so the job is
+        claimable again; ``last_error`` is kept as the failure record until the
+        retried execution succeeds. Returns the refreshed job, or ``None`` when
+        the job is missing / not ``FAILED`` (a losing race).
+        """
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.project_id == project_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.FAILED,
+                )
+                .values(
+                    status=knowledge.InvalidationJobStatus.PENDING,
+                    attempt_count=0,
+                    next_retry_at=None,
+                    finished_at=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                return None
+            return (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeInvalidationJob)
+                        .where(knowledge.NovelKnowledgeInvalidationJob.id == job_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+
+        return await self.execute_with_transaction(_operation)
+
+    async def apply_invalidation_atomic(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        now: Optional[datetime] = None,
+    ) -> InvalidationApplyResult:
+        """Apply one job's invalidation and mark it ``DONE`` in a single transaction.
+
+        Steps inside the one transaction (any failure rolls all of them back):
+
+        1. lock the job row and fence it on ``status='RUNNING' AND
+           lease_token=:token AND lease_expires_at > now`` — a reclaimed or
+           expired lease is refused with ``lease_lost`` *before* any write;
+        2. load the chapter and compute the superseded revision set by walking
+           ``ChapterRevision.base_revision_id`` from the job's ``base_revision_id``
+           (:func:`resolve_superseded_revision_ids`); a broken chain propagates
+           ``RevisionChainError`` and aborts the transaction rather than guessing;
+        3. mark the ``VALID`` evidence anchored on those revisions ``STALE`` — plus
+           (only when a previous body actually existed) the chapter's version-less
+           mirror-document evidence — writing ``stale_reason`` / ``stale_at`` only.
+           Evidence rows, ``quote_hash`` and links are never deleted or rewritten,
+           and later revisions are never touched;
+        4. recompute ``NovelEntity.has_current_evidence`` for the entities cited by
+           this chapter's evidence using the *live* ``current_revision_id``
+           (:func:`_recompute_entity_evidence_flags`); aliases / relationships are
+           only counted, never re-activated;
+        5. mark the job ``DONE`` with the same lease CAS; a mismatch raises and
+           rolls the whole transaction back, so a stale worker can never commit a
+           partial result.
+        """
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            job = (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeInvalidationJob)
+                        .where(knowledge.NovelKnowledgeInvalidationJob.id == job_id)
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if job is None:
+                return InvalidationApplyResult(INVALIDATION_APPLY_NOT_FOUND)
+
+            fenced = (
+                await session.execute(
+                    select(knowledge.NovelKnowledgeInvalidationJob.id)
+                    .where(
+                        knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                        knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                        knowledge.NovelKnowledgeInvalidationJob.lease_token == lease_token,
+                        knowledge.NovelKnowledgeInvalidationJob.lease_expires_at.isnot(None),
+                        knowledge.NovelKnowledgeInvalidationJob.lease_expires_at > now,
+                    )
+                    .with_for_update()
+                )
+            ).first()
+            if fenced is None:
+                return InvalidationApplyResult(INVALIDATION_APPLY_LEASE_LOST)
+
+            chapter = (
+                (
+                    await session.execute(
+                        select(NovelChapter)
+                        .where(NovelChapter.id == job.chapter_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if chapter is None:  # pragma: no cover - the job FK guarantees the chapter
+                raise ValueError(f"chapter {job.chapter_id} is missing for invalidation job {job_id}")
+
+            # ``populate_existing``: the scope walk must never read a stale
+            # identity-map value (an expired ORM attribute would also raise a
+            # lazy-load in the middle of the pure chain helper).
+            revisions = list(
+                (
+                    await session.execute(
+                        select(ChapterRevision)
+                        .where(ChapterRevision.chapter_id == job.chapter_id)
+                        .order_by(ChapterRevision.revision_number.asc(), ChapterRevision.id.asc())
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            superseded = resolve_superseded_revision_ids(revisions, job.base_revision_id, chapter_id=job.chapter_id)
+
+            stale_values = dict(
+                validity_status=knowledge.EvidenceValidityStatus.STALE,
+                stale_reason=f"superseded by revision {job.target_revision_id}",
+                stale_at=now,
+                gmt_updated=now,
+            )
+            stale_scope = [
+                knowledge.NovelEvidence.project_id == job.project_id,
+                knowledge.NovelEvidence.chapter_id == job.chapter_id,
+                knowledge.NovelEvidence.gmt_deleted.is_(None),
+                knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+            ]
+            evidence_marked_stale = 0
+            if superseded:
+                result = await session.execute(
+                    update(knowledge.NovelEvidence)
+                    .where(*stale_scope, knowledge.NovelEvidence.revision_id.in_(superseded))
+                    .values(**stale_values)
+                    .execution_options(synchronize_session=False)
+                )
+                evidence_marked_stale += result.rowcount or 0
+            if job.base_revision_id is not None:
+                # The chapter's mirror-document evidence anchors the body that was
+                # just replaced. A first save replaces nothing, so it is skipped.
+                result = await session.execute(
+                    update(knowledge.NovelEvidence)
+                    .where(
+                        *stale_scope,
+                        knowledge.NovelEvidence.revision_id.is_(None),
+                        knowledge.NovelEvidence.document_id.isnot(None),
+                    )
+                    .values(**stale_values)
+                    .execution_options(synchronize_session=False)
+                )
+                evidence_marked_stale += result.rowcount or 0
+
+            entity_ids = await _knowledge_ids_cited_by_chapter(session, knowledge.NovelEntityEvidence, "entity_id", job)
+            alias_ids = await _knowledge_ids_cited_by_chapter(
+                session, knowledge.NovelEntityAliasEvidence, "alias_id", job
+            )
+            relationship_ids = await _knowledge_ids_cited_by_chapter(
+                session, knowledge.NovelRelationshipEvidence, "relationship_id", job
+            )
+            flagged, cleared = await _recompute_entity_evidence_flags(session, job.project_id, entity_ids, now)
+
+            completion = await session.execute(
+                update(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.id == job_id,
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.RUNNING,
+                    knowledge.NovelKnowledgeInvalidationJob.lease_token == lease_token,
+                )
+                .values(
+                    status=knowledge.InvalidationJobStatus.DONE,
+                    finished_at=now,
+                    last_error=None,
+                    next_retry_at=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (completion.rowcount or 0) != 1:  # pragma: no cover - fenced above
+                raise RuntimeError(f"invalidation job {job_id} lost its lease while applying; rolling back")
+            await session.refresh(job)
+
+            return InvalidationApplyResult(
+                INVALIDATION_APPLY_DONE,
+                job=job,
+                superseded_revision_ids=superseded,
+                evidence_marked_stale=evidence_marked_stale,
+                entities_recomputed=len(set(entity_ids)),
+                entities_flagged_current=flagged,
+                entities_cleared=cleared,
+                aliases_in_scope=len(set(alias_ids)),
+                relationships_in_scope=len(set(relationship_ids)),
+            )
 
         return await self.execute_with_transaction(_operation)
 

@@ -109,6 +109,7 @@ class ErrorCode(Enum):
     NOVEL_EVIDENCE_LINK_NOT_FOUND = ("NOVEL_EVIDENCE_LINK_NOT_FOUND", 2217, HTTPStatus.NOT_FOUND)
     NOVEL_ENTITY_MERGE_CONFLICT = ("NOVEL_ENTITY_MERGE_CONFLICT", 2218, HTTPStatus.CONFLICT)
     NOVEL_ENTITY_TYPE_MISMATCH = ("NOVEL_ENTITY_TYPE_MISMATCH", 2219, HTTPStatus.BAD_REQUEST)
+    NOVEL_INVALIDATION_JOB_NOT_FOUND = ("NOVEL_INVALIDATION_JOB_NOT_FOUND", 2220, HTTPStatus.NOT_FOUND)
 
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
@@ -536,6 +537,16 @@ class NovelEntityTypeMismatchException(BusinessException):
                 "target_entity_type": target_type,
             },
         )
+
+
+class NovelInvalidationJobNotFoundException(BusinessException):
+    """Novel knowledge invalidation job not found (or not owned by the current user)."""
+
+    def __init__(self, job_id: str = None):
+        message = "Novel knowledge invalidation job not found"
+        if job_id:
+            message += f": {job_id}"
+        super().__init__(ErrorCode.NOVEL_INVALIDATION_JOB_NOT_FOUND, message, {"job_id": job_id})
 
 
 # Convenience functions for common exceptions

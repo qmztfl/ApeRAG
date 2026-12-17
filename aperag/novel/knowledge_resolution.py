@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure helpers for the novel knowledge domain (M2.3.2).
+"""Pure helpers for the novel knowledge domain (M2.3.2 / M2.3.5).
 
 This module holds side-effect free functions shared by the knowledge services:
 
@@ -23,6 +23,8 @@ This module holds side-effect free functions shared by the knowledge services:
   inside the relationship idempotency fingerprint (§3.4).
 - :func:`build_relationship_assertion_key` -- the deterministic ``sha256``
   fingerprint that backs the DB-level relationship idempotency constraint (§3.3).
+- :func:`resolve_superseded_revision_ids` -- the invalidation scope of a body
+  revision, walked along the ``ChapterRevision.base_revision_id`` chain (§10.1).
 
 The ``assertion_key`` fingerprint deliberately does **not** use naive
 ``"|".join(...)`` concatenation: a canonical JSON encoding removes field-boundary
@@ -33,7 +35,7 @@ different keys.
 import hashlib
 import json
 import unicodedata
-from typing import Optional
+from typing import Any, Iterable, List, Optional
 
 # Paired quotation / bracket punctuation stripped by ``normalize_name`` (§6.1).
 _PAIRED_PUNCTUATION = "《》「」『』“”‘’（）()【】"
@@ -145,3 +147,60 @@ def build_relationship_assertion_key(
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class RevisionChainError(ValueError):
+    """The ``base_revision_id`` chain of a chapter cannot be walked to its root.
+
+    Raised for a dangling, cross-chapter or cyclic ``base_revision_id`` link.
+    Such a chain makes the invalidation scope undeterminable, so callers must
+    abort instead of falling back to a guess (for instance comparing
+    ``revision_number``).
+    """
+
+
+def resolve_superseded_revision_ids(
+    revisions: Iterable[Any],
+    base_revision_id: Optional[str],
+    *,
+    chapter_id: Optional[str] = None,
+) -> List[str]:
+    """Return the revisions replaced by a new body revision, closest ancestor first.
+
+    The invalidation scope of one body change is ``{base_revision_id} ∪
+    ancestors(base_revision_id)`` (§10.1), i.e. exactly the versions the new
+    revision replaced. ``base_revision_id`` itself (``None`` on a chapter's first
+    save) is *included*; the new revision and anything created after it are
+    **never** included, so a delayed job cannot mark the current body's evidence
+    stale.
+
+    ``revisions`` must be every revision of the chapter (they are append-only, so
+    the list is complete). ``revision_number`` is deliberately not consulted: a
+    restore/rollback revision keeps its own number order and must not widen the
+    scope.
+
+    Raises :class:`RevisionChainError` when a link is dangling, points into
+    another chapter, or forms a cycle.
+    """
+    if base_revision_id is None:
+        return []
+
+    by_id = {getattr(revision, "id"): revision for revision in revisions}
+    superseded: List[str] = []
+    seen = set()
+    current_id: Optional[str] = base_revision_id
+    while current_id is not None:
+        if current_id in seen:
+            raise RevisionChainError(f"cycle in base_revision_id chain at revision {current_id}")
+        revision = by_id.get(current_id)
+        if revision is None:
+            raise RevisionChainError(f"revision {current_id} is not a revision of the chapter")
+        revision_chapter_id = getattr(revision, "chapter_id", chapter_id)
+        if chapter_id is not None and revision_chapter_id != chapter_id:
+            raise RevisionChainError(
+                f"revision {current_id} belongs to chapter {revision_chapter_id}, not {chapter_id}"
+            )
+        seen.add(current_id)
+        superseded.append(revision.id)
+        current_id = getattr(revision, "base_revision_id", None)
+    return superseded
