@@ -30,9 +30,12 @@ the error format identical for pagination and ``review_status`` mistakes.
 """
 
 import logging
-from typing import Optional
+from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from aperag.db.models import User
 from aperag.service.novel_knowledge_candidate_query_service import (
@@ -42,6 +45,10 @@ from aperag.service.novel_knowledge_candidate_query_service import (
     NovelKnowledgeCandidateQueryService,
     RelationshipCandidateItem,
     novel_knowledge_candidate_query_service,
+)
+from aperag.service.novel_knowledge_review_service import (
+    NovelKnowledgeReviewService,
+    novel_knowledge_review_service,
 )
 from aperag.views.auth import required_user
 
@@ -139,4 +146,194 @@ async def list_relationship_candidates_view(
         evidence_id=evidence_id,
         page=page,
         page_size=page_size,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Review API (M2.4.5)
+# --------------------------------------------------------------------------- #
+class ReviewDecisionPayload(str, Enum):
+    """Explicit review action. Reviewer identity always comes from auth."""
+
+    CONFIRM = "CONFIRM"
+    REJECT = "REJECT"
+
+
+class EntityCandidateReviewChanges(BaseModel):
+    """Editable entity fields; mirrors ``ENTITY_REVIEW_CHANGE_FIELDS``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(None, min_length=1, max_length=512)
+    entity_type: Optional[str] = None
+    description: Optional[str] = None
+    attributes: Optional[Dict[str, Any]] = None
+    confidence: Optional[float] = Field(None, ge=0, le=1)
+
+
+class AliasCandidateReviewChanges(BaseModel):
+    """Editable alias fields; mirrors ``ALIAS_REVIEW_CHANGE_FIELDS``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    alias_text: Optional[str] = Field(None, min_length=1, max_length=512)
+    alias_type: Optional[str] = None
+    description: Optional[str] = None
+    context_hint: Optional[str] = None
+
+
+class RelationshipCandidateReviewChanges(BaseModel):
+    """Editable relationship fields; mirrors ``RELATIONSHIP_REVIEW_CHANGE_FIELDS``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: Optional[str] = None
+    properties: Optional[Dict[str, Any]] = None
+    confidence: Optional[float] = Field(None, ge=0, le=1)
+    story_time_end: Optional[str] = None
+    story_time_note: Optional[str] = None
+
+
+class EntityCandidateReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ReviewDecisionPayload
+    changes: Optional[EntityCandidateReviewChanges] = None
+    review_note: Optional[str] = Field(None, max_length=4000)
+    expected_row_version: Optional[int] = Field(None, ge=1)
+
+
+class AliasCandidateReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ReviewDecisionPayload
+    changes: Optional[AliasCandidateReviewChanges] = None
+    expected_row_version: Optional[int] = Field(None, ge=1)
+
+
+class RelationshipCandidateReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ReviewDecisionPayload
+    changes: Optional[RelationshipCandidateReviewChanges] = None
+    expected_row_version: Optional[int] = Field(None, ge=1)
+
+
+class CandidateReviewResponse(BaseModel):
+    """Review outcome; reviewer identity is echoed from the authenticated user."""
+
+    candidate_type: Literal["entity", "alias", "relationship"]
+    id: str
+    project_id: str
+    review_status: str
+    row_version: int
+    decision: str
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    review_note: Optional[str] = None
+
+
+def _enum_value(value):
+    return getattr(value, "value", value)
+
+
+def get_review_service() -> NovelKnowledgeReviewService:
+    """FastAPI dependency so tests can bind the review service to their session."""
+    return novel_knowledge_review_service
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/entities/{candidate_id}/review",
+    tags=["novel"],
+    summary="Confirm or reject a novel entity knowledge candidate",
+)
+async def review_entity_candidate_view(
+    request: Request,
+    project_id: str,
+    candidate_id: str,
+    payload: EntityCandidateReviewRequest,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeReviewService = Depends(get_review_service),
+) -> CandidateReviewResponse:
+    entity = await service.review_entity(
+        candidate_id,
+        str(user.id),
+        decision=payload.decision.value,
+        changes=payload.changes.model_dump(exclude_unset=True) if payload.changes else None,
+        review_note=payload.review_note,
+        expected_row_version=payload.expected_row_version,
+        project_id=project_id,
+    )
+    return CandidateReviewResponse(
+        candidate_type="entity",
+        id=entity.id,
+        project_id=entity.project_id,
+        review_status=_enum_value(entity.review_status),
+        row_version=entity.row_version,
+        decision=payload.decision.value,
+        reviewed_by=entity.reviewed_by,
+        reviewed_at=entity.reviewed_at,
+        review_note=entity.review_note,
+    )
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/aliases/{candidate_id}/review",
+    tags=["novel"],
+    summary="Confirm or reject a novel alias knowledge candidate",
+)
+async def review_alias_candidate_view(
+    request: Request,
+    project_id: str,
+    candidate_id: str,
+    payload: AliasCandidateReviewRequest,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeReviewService = Depends(get_review_service),
+) -> CandidateReviewResponse:
+    alias = await service.review_alias(
+        candidate_id,
+        str(user.id),
+        decision=payload.decision.value,
+        changes=payload.changes.model_dump(exclude_unset=True) if payload.changes else None,
+        expected_row_version=payload.expected_row_version,
+        project_id=project_id,
+    )
+    return CandidateReviewResponse(
+        candidate_type="alias",
+        id=alias.id,
+        project_id=alias.project_id,
+        review_status=_enum_value(alias.review_status),
+        row_version=alias.row_version,
+        decision=payload.decision.value,
+    )
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/relationships/{candidate_id}/review",
+    tags=["novel"],
+    summary="Confirm or reject a novel relationship knowledge candidate",
+)
+async def review_relationship_candidate_view(
+    request: Request,
+    project_id: str,
+    candidate_id: str,
+    payload: RelationshipCandidateReviewRequest,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeReviewService = Depends(get_review_service),
+) -> CandidateReviewResponse:
+    relationship = await service.review_relationship(
+        candidate_id,
+        str(user.id),
+        decision=payload.decision.value,
+        changes=payload.changes.model_dump(exclude_unset=True) if payload.changes else None,
+        expected_row_version=payload.expected_row_version,
+        project_id=project_id,
+    )
+    return CandidateReviewResponse(
+        candidate_type="relationship",
+        id=relationship.id,
+        project_id=relationship.project_id,
+        review_status=_enum_value(relationship.review_status),
+        row_version=relationship.row_version,
+        decision=payload.decision.value,
     )

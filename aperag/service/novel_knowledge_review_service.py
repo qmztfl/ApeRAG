@@ -239,6 +239,17 @@ class NovelKnowledgeReviewService:
         raise ValidationException(f"invalid {field_name}", {field_name: str(value)})
 
     @staticmethod
+    def _require_project_scope(row, project_id: Optional[str], not_found) -> None:
+        """Reject a candidate that belongs to a different NovelProject.
+
+        Used by the API layer, where ``project_id`` is part of the path and must
+        be validated against the candidate; ``project_id`` is immutable, so this
+        read-only guard cannot race with a later transition.
+        """
+        if project_id is not None and row.project_id != project_id:
+            raise not_found
+
+    @staticmethod
     def _require_candidate(row, resource: str, row_id: str) -> None:
         if row.review_status != KnowledgeReviewStatus.CANDIDATE:
             raise NovelReviewConflictException(
@@ -411,14 +422,18 @@ class NovelKnowledgeReviewService:
         changes: Optional[Dict[str, Any]] = None,
         review_note: Optional[str] = None,
         expected_row_version: Optional[int] = None,
+        project_id: Optional[str] = None,
     ) -> NovelEntity:
         """Confirm or reject an entity candidate, optionally applying changes first.
 
         ``changes`` (see ``ENTITY_REVIEW_CHANGE_FIELDS``) and the status change
         are applied atomically. ``review_note`` is recorded on the entity, which
         is the only knowledge table that carries reviewer metadata.
+        ``project_id`` optionally scopes the candidate to the project named in
+        the request path; a mismatch is reported as not found.
         """
         entity = await self._resolve_entity(entity_id, user_id)
+        self._require_project_scope(entity, project_id, NovelEntityNotFoundException(entity_id))
         target_status = self._target_status(decision)
         expected = self._require_fresh_version(entity, expected_row_version, "entity", entity_id)
         self._require_candidate(entity, "entity", entity_id)
@@ -455,6 +470,7 @@ class NovelKnowledgeReviewService:
         decision,
         changes: Optional[Dict[str, Any]] = None,
         expected_row_version: Optional[int] = None,
+        project_id: Optional[str] = None,
     ) -> NovelEntityAlias:
         """Confirm or reject an alias candidate, optionally applying changes first.
 
@@ -463,6 +479,7 @@ class NovelKnowledgeReviewService:
         the alias table has no reviewer columns (see the module docstring).
         """
         alias = await self._resolve_alias(alias_id, user_id)
+        self._require_project_scope(alias, project_id, NovelEntityAliasNotFoundException(alias_id))
         target_status = self._target_status(decision)
         expected = self._require_fresh_version(alias, expected_row_version, "alias", alias_id)
         self._require_candidate(alias, "alias", alias_id)
@@ -515,6 +532,7 @@ class NovelKnowledgeReviewService:
         decision,
         changes: Optional[Dict[str, Any]] = None,
         expected_row_version: Optional[int] = None,
+        project_id: Optional[str] = None,
     ) -> NovelRelationship:
         """Confirm or reject a relationship candidate, optionally applying changes first.
 
@@ -523,6 +541,7 @@ class NovelKnowledgeReviewService:
         statement. ``review_note`` is not accepted (no reviewer columns).
         """
         relationship = await self._resolve_relationship(relationship_id, user_id)
+        self._require_project_scope(relationship, project_id, NovelRelationshipNotFoundException(relationship_id))
         target_status = self._target_status(decision)
         expected = self._require_fresh_version(relationship, expected_row_version, "relationship", relationship_id)
         self._require_candidate(relationship, "relationship", relationship_id)
