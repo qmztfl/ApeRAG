@@ -1,0 +1,93 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const get = vi.hoisted(() => vi.fn());
+
+vi.mock('axios', () => ({ default: { get } }));
+
+import {
+  getNovelProject,
+  listNovelProjects,
+  NOVEL_PROJECTS_PAGE_SIZE,
+  novelProjectPath,
+  novelProjectsPath,
+} from '../novel-projects';
+
+describe('novel project paths', () => {
+  it('uses the backend collection path', () => {
+    expect(novelProjectsPath()).toBe('/novel/projects');
+    expect(novelProjectPath('np-1')).toBe('/novel/projects/np-1');
+  });
+
+  it('encodes the project id so it cannot escape the route segment', () => {
+    expect(novelProjectPath('a/b')).toBe('/novel/projects/a%2Fb');
+  });
+});
+
+describe('listNovelProjects', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests the backend pagination contract', async () => {
+    const signal = new AbortController().signal;
+    get.mockResolvedValue({
+      data: {
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: NOVEL_PROJECTS_PAGE_SIZE,
+        total_pages: 1,
+        has_next: false,
+        has_prev: false,
+      },
+    });
+
+    const result = await listNovelProjects(
+      { page: 2, page_size: 10, status: 'ACTIVE' },
+      signal,
+    );
+
+    expect(get).toHaveBeenCalledWith('/api/v1/novel/projects', {
+      params: { page: 2, page_size: 10, status: 'ACTIVE' },
+      timeout: 15000,
+      signal,
+    });
+    expect(result.total_pages).toBe(1);
+  });
+
+  it('omits the status filter when it is not set', async () => {
+    get.mockResolvedValue({ data: { items: [] } });
+
+    await listNovelProjects();
+
+    expect(get).toHaveBeenCalledWith('/api/v1/novel/projects', {
+      params: {},
+      timeout: 15000,
+      signal: undefined,
+    });
+  });
+});
+
+describe('getNovelProject', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests a single project by id', async () => {
+    get.mockResolvedValue({
+      data: {
+        id: 'np-1',
+        title: 'Alpha',
+        settings: {},
+      },
+    });
+
+    const result = await getNovelProject('np-1');
+
+    expect(get).toHaveBeenCalledWith('/api/v1/novel/projects/np-1', {
+      timeout: 15000,
+      signal: undefined,
+    });
+    expect(result.id).toBe('np-1');
+  });
+});

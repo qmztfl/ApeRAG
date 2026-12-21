@@ -761,5 +761,72 @@
     "audit_logs": "Audit Logs",
     "quotas": "Quotas",
     "prompts": "Prompts"
+  },
+  "page_novel_projects": {
+    "metadata": {
+      "title": "Novel Projects",
+      "description": "Browse and manage your novel projects."
+    },
+    "filters": {
+      "status": "Project status"
+    },
+    "status": {
+      "all": "All",
+      "DRAFT": "Draft",
+      "ACTIVE": "Active",
+      "ARCHIVED": "Archived"
+    },
+    "loading": "Loading novel projects…",
+    "total": "Total projects: {total}",
+    "empty": {
+      "title": "No novel projects",
+      "description": "No novel projects match the current filters."
+    },
+    "error": {
+      "title": "Failed to load novel projects",
+      "description": "Please try again in a moment.",
+      "retry": "Retry",
+      "unauthorized": "Your session has expired. Please sign in again."
+    },
+    "no_description": "No description",
+    "genre_empty": "No genre",
+    "fields": {
+      "created_at": "Created at",
+      "updated_at": "Updated at",
+      "genre": "Genre",
+      "status": "Status",
+      "collection_id": "Collection ID",
+      "settings": "Project settings"
+    },
+    "pagination": {
+      "summary": "Page {page} of {total_pages} · {total} projects",
+      "previous": "Previous",
+      "next": "Next"
+    },
+    "detail": {
+      "metadata": {
+        "title": "Novel Project",
+        "description": "View the novel project details and settings."
+      },
+      "title": "Project details",
+      "back": "Back to projects",
+      "loading": "Loading project…",
+      "not_found": {
+        "title": "Project not found",
+        "description": "The project may have been deleted, or you do not have access."
+      },
+      "error": {
+        "title": "Failed to load project",
+        "description": "Please try again in a moment.",
+        "retry": "Retry",
+        "unauthorized": "Your session has expired. Please sign in again."
+      },
+      "no_description": "No description",
+      "fields": {
+        "title": "Project information"
+      },
+      "collection_none": "Not linked",
+      "settings_empty": "No project settings"
+    }
   }
 }
