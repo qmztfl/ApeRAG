@@ -318,6 +318,35 @@ class AsyncNovelProjectRepositoryMixin(AsyncRepositoryProtocol):
 
         return await self.execute_with_transaction(_operation)
 
+    async def patch_novel_project(
+        self, project_id: str, user_id: str, values: Dict[str, object]
+    ) -> Optional[NovelProject]:
+        """Patch mutable project fields, applying explicit ``None`` values.
+
+        Unlike :meth:`update_novel_project`, every key present in ``values`` is
+        applied, so callers can clear nullable fields with an explicit null.
+        """
+
+        async def _operation(session: AsyncSession):
+            stmt = select(NovelProject).where(
+                NovelProject.id == project_id,
+                NovelProject.user_id == user_id,
+                NovelProject.gmt_deleted.is_(None),
+            )
+            result = await session.execute(stmt)
+            project = result.scalars().first()
+            if project is None:
+                return None
+
+            for key, value in values.items():
+                setattr(project, key, value)
+
+            await session.flush()
+            await session.refresh(project)
+            return project
+
+        return await self.execute_with_transaction(_operation)
+
     async def soft_delete_novel_project(self, project_id: str, user_id: str) -> bool:
         """Soft delete a project owned by ``user_id``. Returns ``False`` when not found."""
 

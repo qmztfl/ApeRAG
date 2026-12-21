@@ -199,6 +199,205 @@ async def test_create_project_rejects_invalid_settings(client, app):
 
 
 # --------------------------------------------------------------------------- #
+# Project update
+# --------------------------------------------------------------------------- #
+async def test_update_project_title_trims_and_preserves_other_fields(client, app, project_service):
+    project = await _make_project(
+        project_service,
+        title="Alpha",
+        description="Old description",
+        genre="fantasy",
+        settings={"tone": "dark"},
+    )
+    _login(app)
+
+    response = await client.patch(
+        f"{PROJECTS_PATH}/{project.id}",
+        json={"title": "  Beta  "},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == project.id
+    assert body["title"] == "Beta"
+    assert body["description"] == "Old description"
+    assert body["genre"] == "fantasy"
+    assert body["settings"] == {"tone": "dark"}
+    assert body["status"] == "DRAFT"
+    assert "user_id" not in body
+    assert "gmt_deleted" not in body
+
+
+async def test_update_project_description_and_genre(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha", description="Old", genre="fantasy")
+    _login(app)
+
+    response = await client.patch(
+        f"{PROJECTS_PATH}/{project.id}",
+        json={"description": "New description", "genre": "sci-fi"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["title"] == "Alpha"
+    assert body["description"] == "New description"
+    assert body["genre"] == "sci-fi"
+
+
+async def test_update_project_settings(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    response = await client.patch(
+        f"{PROJECTS_PATH}/{project.id}",
+        json={"settings": {"tone": "light", "nested": {"level": 2}}},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["settings"] == {
+        "tone": "light",
+        "nested": {"level": 2},
+    }
+
+
+async def test_update_project_only_changes_submitted_fields(client, app, project_service):
+    project = await _make_project(
+        project_service,
+        title="Alpha",
+        description="Old",
+        genre="fantasy",
+        settings={"tone": "dark"},
+    )
+    _login(app)
+
+    response = await client.patch(
+        f"{PROJECTS_PATH}/{project.id}",
+        json={"genre": "mystery"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["title"] == "Alpha"
+    assert body["description"] == "Old"
+    assert body["settings"] == {"tone": "dark"}
+    assert body["genre"] == "mystery"
+
+
+async def test_update_project_explicit_null_clears_optional_fields(client, app, project_service):
+    project = await _make_project(
+        project_service,
+        title="Alpha",
+        description="Old",
+        genre="fantasy",
+        settings={"tone": "dark"},
+    )
+    _login(app)
+
+    response = await client.patch(
+        f"{PROJECTS_PATH}/{project.id}",
+        json={"description": None, "genre": None},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["description"] is None
+    assert body["genre"] is None
+    assert body["title"] == "Alpha"
+    assert body["settings"] == {"tone": "dark"}
+
+
+async def test_update_project_null_settings_normalizes_to_empty_object(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha", settings={"tone": "dark"})
+    _login(app)
+
+    response = await client.patch(
+        f"{PROJECTS_PATH}/{project.id}",
+        json={"settings": None},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["settings"] == {}
+
+
+async def test_update_project_validates_title_and_genre(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    empty = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"title": ""})
+    whitespace = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"title": "   "})
+    null_title = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"title": None})
+    too_long = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"title": "x" * 257})
+    genre_too_long = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"genre": "g" * 65})
+
+    assert empty.status_code == 422
+    assert whitespace.status_code == 400
+    assert whitespace.json()["error_code"] == "INVALID_PARAMETER"
+    assert null_title.status_code == 422
+    assert too_long.status_code == 422
+    assert genre_too_long.status_code == 422
+
+
+async def test_update_project_rejects_invalid_settings(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    as_list = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"settings": ["dark"]})
+    as_string = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"settings": "dark"})
+
+    assert as_list.status_code == 422
+    assert as_string.status_code == 422
+
+
+async def test_update_project_rejects_controlled_fields(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    for payload in (
+        {"status": "ACTIVE"},
+        {"collection_id": "collection-1"},
+        {"user_id": OTHER_USER},
+        {"id": "np-other"},
+        {"gmt_created": "2026-12-21T00:00:00Z"},
+    ):
+        response = await client.patch(f"{PROJECTS_PATH}/{project.id}", json=payload)
+        assert response.status_code == 422
+
+    stored = await project_service.get_project(project.id, USER)
+    assert stored.title == "Alpha"
+    assert stored.status in ("DRAFT", NovelProjectStatus.DRAFT)
+    assert stored.collection_id is None
+
+
+async def test_update_project_requires_authentication(client, project_service):
+    project = await _make_project(project_service, title="Alpha")
+
+    response = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"title": "Beta"})
+
+    assert response.status_code == 401
+
+
+async def test_update_project_missing_returns_404(client, app):
+    _login(app)
+
+    response = await client.patch(f"{PROJECTS_PATH}/npmissing", json={"title": "Beta"})
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+
+async def test_update_project_rejects_non_owner(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app, OTHER_USER)
+
+    response = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"title": "Hijacked"})
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+    stored = await project_service.get_project(project.id, USER)
+    assert stored.title == "Alpha"
+
+
+# --------------------------------------------------------------------------- #
 # Project list
 # --------------------------------------------------------------------------- #
 async def test_list_projects_default_pagination(client, app, project_service):

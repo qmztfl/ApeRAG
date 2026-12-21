@@ -35,7 +35,7 @@ from enum import Enum
 from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aperag.db.models import User
 from aperag.service.novel_knowledge_candidate_query_service import (
@@ -93,6 +93,21 @@ class NovelProjectCreate(BaseModel):
     description: Optional[str] = None
     genre: Optional[str] = Field(default=None, max_length=64)
     settings: Optional[dict[str, Any]] = None
+
+
+class NovelProjectUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    description: Optional[str] = None
+    genre: Optional[str] = Field(default=None, max_length=64)
+    settings: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_title(self):
+        if "title" in self.model_fields_set and self.title is None:
+            raise ValueError("title must be a string")
+        return self
 
 
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
@@ -196,6 +211,27 @@ async def get_novel_project_view(
     service: NovelProjectService = Depends(get_novel_project_service),
 ) -> NovelProjectDetail:
     project = await service.get_project(project_id, str(user.id))
+    item = _project_item(project)
+    return NovelProjectDetail(
+        **item.model_dump(),
+        settings=_project_settings(project),
+    )
+
+
+@router.patch(
+    "/novel/projects/{project_id}",
+    tags=["novel"],
+    summary="Update a novel project",
+)
+async def update_novel_project_view(
+    request: Request,
+    project_id: str,
+    payload: NovelProjectUpdate,
+    user: User = Depends(required_user),
+    service: NovelProjectService = Depends(get_novel_project_service),
+) -> NovelProjectDetail:
+    values = payload.model_dump(exclude_unset=True)
+    project = await service.patch_project(project_id, str(user.id), values)
     item = _project_item(project)
     return NovelProjectDetail(
         **item.model_dump(),

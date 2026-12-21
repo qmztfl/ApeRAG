@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_PROJECT_PAGE_SIZE = 20
 MAX_PROJECT_PAGE_SIZE = 100
 
+PATCHABLE_PROJECT_FIELDS = {"title", "description", "genre", "settings"}
+
 
 @dataclass(frozen=True)
 class NovelProjectPage:
@@ -230,6 +232,27 @@ class NovelProjectService:
                 raise NovelCollectionAlreadyLinkedException(collection_id) from exc
             raise
 
+        if project is None:
+            raise NovelProjectNotFoundException(project_id)
+        return project
+
+    async def patch_project(self, project_id: str, user_id: str, values: dict) -> NovelProject:
+        """Partially update mutable project fields.
+
+        Keys absent from ``values`` are left untouched, while an explicit
+        ``None`` clears the corresponding nullable column.
+        """
+        unknown = set(values) - PATCHABLE_PROJECT_FIELDS
+        if unknown:
+            raise ValidationException("unsupported project fields", {"fields": sorted(unknown)})
+
+        if "title" in values:
+            title = values["title"]
+            if title is None or not title.strip():
+                raise ValidationException("title must not be empty")
+            values = {**values, "title": title.strip()}
+
+        project = await self.db_ops.patch_novel_project(project_id, user_id, values)
         if project is None:
             raise NovelProjectNotFoundException(project_id)
         return project

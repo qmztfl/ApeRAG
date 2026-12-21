@@ -160,6 +160,36 @@ async def test_project_create_validates_and_trims_title(project_service):
         await project_service.create_project("user1", "   ")
 
 
+async def test_project_patch_updates_selected_fields(project_service):
+    project = await project_service.create_project(
+        "user1",
+        "Alpha",
+        description="Old",
+        genre="fantasy",
+        settings={"tone": "dark"},
+    )
+
+    updated = await project_service.patch_project(project.id, "user1", {"description": None})
+
+    assert updated.description is None
+    assert updated.title == "Alpha"
+    assert updated.genre == "fantasy"
+    assert updated.settings == {"tone": "dark"}
+
+    retitled = await project_service.patch_project(project.id, "user1", {"title": "  Beta  "})
+    assert retitled.title == "Beta"
+    assert retitled.description is None
+
+    for values in ({"title": "   "}, {"title": None}, {"status": "ACTIVE"}):
+        with pytest.raises(ValidationException):
+            await project_service.patch_project(project.id, "user1", values)
+
+    with pytest.raises(NovelProjectNotFoundException):
+        await project_service.patch_project("np-missing", "user1", {"title": "X"})
+    with pytest.raises(NovelProjectNotFoundException):
+        await project_service.patch_project(project.id, "user2", {"title": "X"})
+
+
 async def test_project_list_page_metadata_and_validation(project_service):
     empty = await project_service.list_projects_page("user1")
     assert empty.items == []
