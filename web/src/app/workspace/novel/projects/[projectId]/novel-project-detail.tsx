@@ -14,10 +14,13 @@ import {
   LoaderCircle,
   Pencil,
   RotateCw,
+  Trash2,
 } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
+import { NovelProjectDeleteDialog } from '../novel-project-delete-dialog';
 import { NovelProjectEditDialog } from './novel-project-edit-dialog';
 
 type LoadStatus = 'loading' | 'success' | 'error' | 'not_found';
@@ -38,12 +41,14 @@ function statusVariant(
 export function NovelProjectDetail({ projectId }: { projectId: string }) {
   const t = useTranslations('page_novel_projects');
   const format = useFormatter();
+  const router = useRouter();
 
   const [loadStatus, setLoadStatus] = useState<LoadStatus>('loading');
   const [project, setProject] = useState<NovelProjectDetailData | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
 
   const errorFallback = t('detail.error.description');
 
@@ -172,6 +177,15 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
             <Pencil />
             {t('edit.button')}
           </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setDeleteOpen(true)}
+          >
+            <Trash2 />
+            {t('delete.button')}
+          </Button>
         </div>
       </div>
 
@@ -241,6 +255,13 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
         onOpenChange={setEditOpen}
         project={project}
         onUpdated={(updated) => setProject(updated)}
+      />
+
+      <NovelProjectDeleteDialog
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        project={project}
+        onDeleted={() => router.push('/workspace/novel/projects')}
       />
     </div>
   );

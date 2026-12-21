@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/card';
 import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type {
+  NovelProjectItem,
   NovelProjectListResult,
   NovelProjectStatus,
 } from '@/lib/api/novel-projects';
@@ -27,11 +28,13 @@ import {
   LoaderCircle,
   Plus,
   RotateCw,
+  Trash2,
 } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { NovelProjectCreateDialog } from './novel-project-create-dialog';
+import { NovelProjectDeleteDialog } from './novel-project-delete-dialog';
 
 type LoadStatus = 'loading' | 'success' | 'error';
 
@@ -61,6 +64,9 @@ export function NovelProjectList() {
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<NovelProjectItem | null>(
+    null,
+  );
 
   const errorFallback = t('error.description');
 
@@ -120,6 +126,11 @@ export function NovelProjectList() {
     setReloadKey((key) => key + 1);
   };
 
+  const handleDeleted = () => {
+    setDeleteTarget(null);
+    setReloadKey((key) => key + 1);
+  };
+
   const renderContent = () => {
     if (loadStatus === 'loading') {
       return (
@@ -173,12 +184,14 @@ export function NovelProjectList() {
         </div>
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {result.items.map((project) => (
-            <Link
+            <Card
               key={project.id}
-              href={`/workspace/novel/projects/${project.id}`}
-              className="block"
+              className="hover:bg-accent/30 h-full gap-3 rounded-md"
             >
-              <Card className="hover:bg-accent/30 h-full cursor-pointer gap-3 rounded-md">
+              <Link
+                href={`/workspace/novel/projects/${project.id}`}
+                className="flex flex-1 flex-col gap-3"
+              >
                 <CardHeader className="px-4">
                   <CardTitle className="break-words">{project.title}</CardTitle>
                   <CardAction>
@@ -190,7 +203,9 @@ export function NovelProjectList() {
                 <CardDescription className="line-clamp-2 px-4">
                   {project.description || t('no_description')}
                 </CardDescription>
-                <CardFooter className="mt-auto flex flex-col items-start gap-2 px-4 text-xs">
+              </Link>
+              <CardFooter className="mt-auto flex items-end justify-between gap-2 px-4 text-xs">
+                <div className="flex flex-col gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     {project.genre ? (
                       <Badge variant="outline">{project.genre}</Badge>
@@ -211,9 +226,18 @@ export function NovelProjectList() {
                       {format.dateTime(new Date(project.gmt_updated), 'medium')}
                     </span>
                   </div>
-                </CardFooter>
-              </Card>
-            </Link>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`${t('delete.button')}: ${project.title}`}
+                  onClick={() => setDeleteTarget(project)}
+                >
+                  <Trash2 />
+                </Button>
+              </CardFooter>
+            </Card>
           ))}
         </div>
 
@@ -293,6 +317,18 @@ export function NovelProjectList() {
         onOpenChange={setCreateOpen}
         onCreated={handleCreated}
       />
+
+      {deleteTarget ? (
+        <NovelProjectDeleteDialog
+          key={deleteTarget.id}
+          open
+          onOpenChange={(next) => {
+            if (!next) setDeleteTarget(null);
+          }}
+          project={deleteTarget}
+          onDeleted={handleDeleted}
+        />
+      ) : null}
     </div>
   );
 }

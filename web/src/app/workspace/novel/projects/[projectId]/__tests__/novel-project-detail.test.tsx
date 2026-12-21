@@ -6,6 +6,8 @@ import type { NovelProjectDetail as NovelProjectDetailData } from '@/lib/api/nov
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   update: vi.fn(),
+  remove: vi.fn(),
+  push: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -15,8 +17,13 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     ...actual,
     getNovelProject: mocks.get,
     updateNovelProject: mocks.update,
+    deleteNovelProject: mocks.remove,
   };
 });
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: mocks.push }),
+}));
 
 const translations = vi.hoisted(() => ({
   t: (key: string) => key,
@@ -48,6 +55,8 @@ describe('NovelProjectDetail', () => {
   beforeEach(() => {
     mocks.get.mockReset();
     mocks.update.mockReset();
+    mocks.remove.mockReset();
+    mocks.push.mockReset();
   });
 
   it('shows a loading state before the project is fetched', () => {
@@ -181,5 +190,40 @@ describe('NovelProjectDetail', () => {
     );
     expect(await screen.findByText('Beta')).toBeInTheDocument();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('deletes the project and navigates back to the list', async () => {
+    mocks.get.mockResolvedValue(project);
+    mocks.remove.mockResolvedValue(undefined);
+
+    render(<NovelProjectDetail projectId="project-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'delete.button' }));
+    expect(screen.getByText('delete.title')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'delete.confirm' }));
+
+    await waitFor(() => expect(mocks.remove).toHaveBeenCalledWith('project-1'));
+    await waitFor(() =>
+      expect(mocks.push).toHaveBeenCalledWith('/workspace/novel/projects'),
+    );
+  });
+
+  it('stays on the detail page when deletion fails', async () => {
+    mocks.get.mockResolvedValue(project);
+    mocks.remove.mockRejectedValue({
+      response: { status: 500, data: { message: 'boom' } },
+    });
+
+    render(<NovelProjectDetail projectId="project-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'delete.button' }));
+    fireEvent.click(screen.getByRole('button', { name: 'delete.confirm' }));
+
+    expect(await screen.findByText('delete.error.title')).toBeInTheDocument();
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(screen.getAllByText('Alpha').length).toBeGreaterThan(0);
   });
 });

@@ -9,6 +9,8 @@ import type {
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   create: vi.fn(),
+  remove: vi.fn(),
+  success: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -18,8 +20,13 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     ...actual,
     listNovelProjects: mocks.list,
     createNovelProject: mocks.create,
+    deleteNovelProject: mocks.remove,
   };
 });
+
+vi.mock('sonner', () => ({
+  toast: { success: mocks.success, error: vi.fn() },
+}));
 
 const translations = vi.hoisted(() => ({
   t: (key: string, values?: Record<string, string>) =>
@@ -66,6 +73,8 @@ describe('NovelProjectList', () => {
   beforeEach(() => {
     mocks.list.mockReset();
     mocks.create.mockReset();
+    mocks.remove.mockReset();
+    mocks.success.mockReset();
   });
 
   it('shows a loading state while the request is pending', () => {
@@ -235,5 +244,72 @@ describe('NovelProjectList', () => {
         expect.any(AbortSignal),
       ),
     );
+  });
+
+  it('shows a delete action for each project', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(<NovelProjectList />);
+    await screen.findByText('Alpha');
+
+    expect(
+      screen.getByRole('button', { name: 'delete.button: Alpha' }),
+    ).toBeInTheDocument();
+  });
+
+  it('cancelling deletion does not call the API', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(<NovelProjectList />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'delete.button: Alpha' }),
+    );
+    expect(screen.getByText('delete.title')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'delete.cancel' }));
+
+    expect(mocks.remove).not.toHaveBeenCalled();
+    expect(screen.queryByText('delete.title')).not.toBeInTheDocument();
+  });
+
+  it('deletes a project and refreshes the list', async () => {
+    mocks.list
+      .mockResolvedValueOnce(listResult())
+      .mockResolvedValue(listResult({ items: [], total: 0, total_pages: 1 }));
+    mocks.remove.mockResolvedValue(undefined);
+
+    render(<NovelProjectList />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'delete.button: Alpha' }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'delete.confirm' }));
+
+    await waitFor(() => expect(mocks.remove).toHaveBeenCalledWith('project-1'));
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('empty.title')).toBeInTheDocument();
+    expect(mocks.success).toHaveBeenCalledWith('delete.success');
+  });
+
+  it('keeps the project when deletion fails', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.remove.mockRejectedValue({
+      response: { status: 500, data: { message: 'boom' } },
+    });
+
+    render(<NovelProjectList />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'delete.button: Alpha' }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'delete.confirm' }));
+
+    expect(await screen.findByText('delete.error.title')).toBeInTheDocument();
+    expect(screen.getAllByText('Alpha').length).toBeGreaterThan(0);
+    expect(mocks.list).toHaveBeenCalledTimes(1);
   });
 });

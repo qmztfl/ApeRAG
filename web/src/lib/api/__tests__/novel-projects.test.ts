@@ -3,11 +3,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const get = vi.hoisted(() => vi.fn());
 const post = vi.hoisted(() => vi.fn());
 const patch = vi.hoisted(() => vi.fn());
+const del = vi.hoisted(() => vi.fn());
 
-vi.mock('axios', () => ({ default: { get, post, patch } }));
+vi.mock('axios', () => ({ default: { get, post, patch, delete: del } }));
 
 import {
   createNovelProject,
+  deleteNovelProject,
   getNovelProject,
   listNovelProjects,
   NOVEL_PROJECTS_PAGE_SIZE,
@@ -154,5 +156,28 @@ describe('updateNovelProject', () => {
     await expect(updateNovelProject('np-1', { title: 'Beta' })).rejects.toBe(
       error,
     );
+  });
+});
+
+describe('deleteNovelProject', () => {
+  beforeEach(() => {
+    del.mockReset();
+  });
+
+  it('deletes the project without parsing a response body', async () => {
+    del.mockResolvedValue({ status: 204, data: '' });
+
+    await expect(deleteNovelProject('np-1')).resolves.toBeUndefined();
+
+    expect(del).toHaveBeenCalledWith('/api/v1/novel/projects/np-1', {
+      timeout: 15000,
+    });
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    del.mockRejectedValue(error);
+
+    await expect(deleteNovelProject('np-1')).rejects.toBe(error);
   });
 });

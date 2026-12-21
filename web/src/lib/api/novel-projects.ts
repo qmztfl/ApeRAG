@@ -127,3 +127,11 @@ export async function updateNovelProject(
   );
   return response.data;
 }
+
+export async function deleteNovelProject(projectId: string): Promise<void> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  // The backend responds with 204 No Content, so the body must not be parsed.
+  await axios.delete(`${basePath}/api/v1${novelProjectPath(projectId)}`, {
+    timeout: REQUEST_TIMEOUT_MS,
+  });
+}

@@ -33,6 +33,10 @@ vi.mock('next-intl/server', () => ({
   getTranslations: async () => translations.t,
 }));
 
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn() }),
+}));
+
 vi.mock('@/components/page-container', () => ({
   PageContainer: ({ children }: { children?: ReactNode }) => (
     <div>{children}</div>

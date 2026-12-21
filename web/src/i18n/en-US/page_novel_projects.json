@@ -87,6 +87,22 @@
       "unauthorized": "Your session has expired. Please sign in again."
     }
   },
+  "delete": {
+    "button": "Delete project",
+    "title": "Delete novel project",
+    "description": "Are you sure you want to delete \"{title}\"?",
+    "impact": "The project will be removed from your novel project list. It is soft-deleted, so its chapters and revisions are not physically deleted.",
+    "cancel": "Cancel",
+    "confirm": "Delete project",
+    "deleting": "Deleting…",
+    "success": "Novel project deleted",
+    "error": {
+      "title": "Failed to delete the novel project",
+      "description": "Please try again in a moment.",
+      "unauthorized": "Your session has expired. Please sign in again.",
+      "not_found": "The project does not exist, or you no longer have access."
+    }
+  },
   "detail": {
     "metadata": {
       "title": "Novel Project",

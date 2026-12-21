@@ -855,6 +855,22 @@
         "unauthorized": "登录状态已失效，请重新登录。"
       }
     },
+    "delete": {
+      "button": "删除项目",
+      "title": "删除小说项目",
+      "description": "确定要删除「{title}」吗？",
+      "impact": "删除后，该项目将从你的小说项目列表中移除。项目采用软删除，相关章节和修订记录不会被物理删除。",
+      "cancel": "取消",
+      "confirm": "确认删除",
+      "deleting": "删除中…",
+      "success": "小说项目已删除",
+      "error": {
+        "title": "删除小说项目失败",
+        "description": "请稍后重试。",
+        "unauthorized": "登录状态已失效，请重新登录。",
+        "not_found": "项目不存在，或你已无权访问。"
+      }
+    },
     "detail": {
       "metadata": {
         "title": "小说项目详情",
