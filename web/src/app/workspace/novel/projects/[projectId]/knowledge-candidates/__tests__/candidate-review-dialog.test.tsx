@@ -481,4 +481,28 @@ describe('CandidateReviewDialog', () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(mocks.review).not.toHaveBeenCalled();
   });
+
+  it('keeps the dialog open while the review request is pending', async () => {
+    let resolveReview:
+      | ((value: NovelCandidateReviewResponse) => void)
+      | undefined;
+    mocks.review.mockReturnValue(
+      new Promise((resolve) => {
+        resolveReview = resolve;
+      }),
+    );
+    const { onOpenChange } = renderDialog(entityCandidate);
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review.confirm_submit' }),
+    );
+
+    const cancel = screen.getByRole('button', { name: 'review.cancel' });
+    expect(cancel).toBeDisabled();
+    fireEvent.click(cancel);
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+    resolveReview?.(reviewResponse(entityCandidate));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
 });

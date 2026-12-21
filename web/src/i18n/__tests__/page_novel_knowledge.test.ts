@@ -17,9 +17,33 @@ function collectKeys(value: unknown, prefix = ''): string[] {
     .sort();
 }
 
+function collectPlaceholders(
+  value: unknown,
+  prefix = '',
+  result: Record<string, string[]> = {},
+): Record<string, string[]> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [key, child] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      collectPlaceholders(child, prefix ? `${prefix}.${key}` : key, result);
+    }
+  } else if (typeof value === 'string' && prefix) {
+    result[prefix] = [...value.matchAll(/\{(\w+)\}/g)]
+      .map((match) => match[1])
+      .sort();
+  }
+
+  return result;
+}
+
 describe('page_novel_knowledge translations', () => {
   it('has the same keys in English and Chinese', () => {
     expect(collectKeys(zh)).toEqual(collectKeys(en));
+  });
+
+  it('uses the same message placeholders in English and Chinese', () => {
+    expect(collectPlaceholders(zh)).toEqual(collectPlaceholders(en));
   });
 
   it('is merged into both locale bundles', () => {

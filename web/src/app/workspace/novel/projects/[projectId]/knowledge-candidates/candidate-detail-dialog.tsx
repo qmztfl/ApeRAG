@@ -240,12 +240,14 @@ export function CandidateDetailDialog({
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t('details.title')}</DialogTitle>
-          <DialogDescription>{t('details.description')}</DialogDescription>
+          <DialogDescription className="break-words">
+            {t('details.description')}
+          </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-5">
           <section className="space-y-2">
-            <h3 className="text-sm font-medium">
+            <h3 className="text-sm font-medium break-words">
               {candidateDisplayName(candidate)}
             </h3>
             <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">

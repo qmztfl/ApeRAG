@@ -519,7 +519,7 @@ export function CandidateReviewDialog({
         <CircleAlert />
         <AlertTitle>{titleText}</AlertTitle>
         <AlertDescription className="gap-2">
-          <p>{descriptionText}</p>
+          <p className="break-words">{descriptionText}</p>
           {status === 409 ? (
             <Button
               type="button"
@@ -603,7 +603,7 @@ export function CandidateReviewDialog({
             <FormControl>
               <Textarea
                 {...field}
-                className="min-h-20 font-mono text-xs"
+                className="min-h-20 font-mono text-xs break-all"
                 placeholder="{}"
                 disabled={pending}
               />
@@ -733,7 +733,7 @@ export function CandidateReviewDialog({
             <FormControl>
               <Textarea
                 {...field}
-                className="min-h-20 font-mono text-xs"
+                className="min-h-20 font-mono text-xs break-all"
                 placeholder="{}"
                 disabled={pending}
               />
@@ -810,7 +810,9 @@ export function CandidateReviewDialog({
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogDescription className="break-words">
+            {description}
+          </DialogDescription>
         </DialogHeader>
 
         {mode === 'edit' ? (

@@ -385,4 +385,128 @@ describe('KnowledgeCandidateReview', () => {
     await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
     expect(await screen.findByText('details.title')).toBeInTheDocument();
   });
+
+  it('exposes the active review status filter state', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    const candidateFilter = screen.getByRole('button', {
+      name: 'review_status.CANDIDATE',
+    });
+    const allFilter = screen.getByRole('button', { name: 'review_status.all' });
+
+    expect(candidateFilter).toHaveAttribute('aria-pressed', 'true');
+    expect(allFilter).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(allFilter);
+
+    await waitFor(() =>
+      expect(allFilter).toHaveAttribute('aria-pressed', 'true'),
+    );
+    expect(candidateFilter).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('resets to the first page when a filter changes', async () => {
+    mocks.list
+      .mockResolvedValueOnce(
+        queryResult([entityCandidate], {
+          total: 21,
+          total_pages: 2,
+          has_next: true,
+        }),
+      )
+      .mockResolvedValue(
+        queryResult([entityCandidate], {
+          page: 2,
+          total: 21,
+          total_pages: 2,
+          has_prev: true,
+        }),
+      );
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'pagination.next' }));
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'entity',
+        expect.objectContaining({ page: 2 }),
+        expect.anything(),
+      ),
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review_status.REJECTED' }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'entity',
+        expect.objectContaining({ page: 1, review_status: 'REJECTED' }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it('falls back to the previous page when a review empties the last page', async () => {
+    const pageTwoCandidate = {
+      ...entityCandidate,
+      id: 'entity-2',
+      name: 'Beta',
+    };
+    mocks.list
+      .mockResolvedValueOnce(
+        queryResult([entityCandidate], {
+          total: 21,
+          total_pages: 2,
+          has_next: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        queryResult([pageTwoCandidate], {
+          page: 2,
+          total: 21,
+          total_pages: 2,
+          has_prev: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        queryResult([], { page: 2, total: 20, total_pages: 1 }),
+      )
+      .mockResolvedValue(queryResult([entityCandidate], { total: 20 }));
+    mocks.review.mockResolvedValue({
+      candidate_type: 'entity',
+      id: 'entity-2',
+      project_id: 'proj-1',
+      review_status: 'CONFIRMED',
+      row_version: 2,
+      decision: 'CONFIRM',
+    });
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'pagination.next' }));
+    await screen.findByText('Beta');
+
+    fireEvent.click(screen.getByRole('button', { name: 'actions.confirm' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review.confirm_submit' }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'entity',
+        expect.objectContaining({ page: 1 }),
+        expect.anything(),
+      ),
+    );
+    expect(await screen.findByText('Alpha')).toBeInTheDocument();
+  });
 });

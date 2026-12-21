@@ -258,7 +258,7 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
           <CircleAlert />
           <AlertTitle>{t('error.title')}</AlertTitle>
           <AlertDescription className="gap-2">
-            <p>{errorMessage || errorFallback}</p>
+            <p className="break-words">{errorMessage || errorFallback}</p>
             <Button variant="outline" size="sm" onClick={handleRetry}>
               <RotateCw />
               {t('error.retry')}
@@ -287,7 +287,7 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
         <div className="text-muted-foreground text-sm">
           {t('total', { total: String(result.total) })}
         </div>
-        <div className="overflow-hidden rounded-lg border">
+        <div className="w-full overflow-x-auto rounded-lg border">
           <Table>
             <TableHeader className="bg-muted sticky top-0 z-10">
               <TableRow>
@@ -420,6 +420,7 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
             type="button"
             size="sm"
             variant={reviewStatus === undefined ? 'default' : 'outline'}
+            aria-pressed={reviewStatus === undefined}
             onClick={() => handleReviewStatusChange(undefined)}
           >
             {t('review_status.all')}
@@ -430,6 +431,7 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
               type="button"
               size="sm"
               variant={reviewStatus === statusValue ? 'default' : 'outline'}
+              aria-pressed={reviewStatus === statusValue}
               onClick={() => handleReviewStatusChange(statusValue)}
             >
               {t(`review_status.${statusValue}`)}
