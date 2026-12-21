@@ -39,6 +39,30 @@
     "previous": "Previous",
     "next": "Next"
   },
+  "create": {
+    "button": "Create novel project",
+    "title": "Create novel project",
+    "description": "Enter the basic project information. You can refine it after creation.",
+    "fields": {
+      "title": "Project title",
+      "description": "Description",
+      "genre": "Genre"
+    },
+    "validation": {
+      "title_required": "Please enter a project title.",
+      "title_too_long": "The title must be 256 characters or fewer.",
+      "genre_too_long": "The genre must be 64 characters or fewer."
+    },
+    "submit": "Create",
+    "submitting": "Creating…",
+    "cancel": "Cancel",
+    "success": "Novel project created",
+    "error": {
+      "title": "Failed to create the novel project",
+      "description": "Please try again in a moment.",
+      "unauthorized": "Your session has expired. Please sign in again."
+    }
+  },
   "detail": {
     "metadata": {
       "title": "Novel Project",

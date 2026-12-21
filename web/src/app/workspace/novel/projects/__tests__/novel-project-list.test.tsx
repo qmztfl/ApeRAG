@@ -8,6 +8,7 @@ import type {
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
+  create: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -16,6 +17,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
   return {
     ...actual,
     listNovelProjects: mocks.list,
+    createNovelProject: mocks.create,
   };
 });
 
@@ -63,6 +65,7 @@ function listResult(
 describe('NovelProjectList', () => {
   beforeEach(() => {
     mocks.list.mockReset();
+    mocks.create.mockReset();
   });
 
   it('shows a loading state while the request is pending', () => {
@@ -187,5 +190,50 @@ describe('NovelProjectList', () => {
     render(<NovelProjectList />);
 
     expect(await screen.findByText('error.unauthorized')).toBeInTheDocument();
+  });
+
+  it('refreshes the first unfiltered page after creating a project', async () => {
+    const created = {
+      ...project,
+      id: 'project-2',
+      title: 'Gamma',
+      gmt_created: '2026-12-21T11:00:00Z',
+      gmt_updated: '2026-12-21T11:00:00Z',
+    };
+    mocks.list
+      .mockResolvedValueOnce(listResult())
+      .mockResolvedValueOnce(listResult())
+      .mockResolvedValue(listResult({ items: [created, project], total: 2 }));
+    mocks.create.mockResolvedValue(created);
+
+    render(<NovelProjectList />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'status.ACTIVE' }));
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        { page: 1, page_size: 20, status: 'ACTIVE' },
+        expect.any(AbortSignal),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'create.button' }));
+    fireEvent.change(screen.getByLabelText('create.fields.title'), {
+      target: { value: 'Gamma' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'create.submit' }));
+
+    expect(await screen.findByText('Gamma')).toBeInTheDocument();
+    expect(mocks.create).toHaveBeenCalledWith({
+      title: 'Gamma',
+      description: undefined,
+      genre: undefined,
+    });
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        { page: 1, page_size: 20 },
+        expect.any(AbortSignal),
+      ),
+    );
   });
 });

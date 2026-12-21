@@ -39,6 +39,30 @@
     "previous": "上一页",
     "next": "下一页"
   },
+  "create": {
+    "button": "创建小说项目",
+    "title": "创建小说项目",
+    "description": "填写项目的基础信息，创建后可以继续完善。",
+    "fields": {
+      "title": "项目标题",
+      "description": "项目简介",
+      "genre": "小说类型"
+    },
+    "validation": {
+      "title_required": "请输入项目标题。",
+      "title_too_long": "标题不能超过 256 个字符。",
+      "genre_too_long": "类型不能超过 64 个字符。"
+    },
+    "submit": "创建",
+    "submitting": "创建中…",
+    "cancel": "取消",
+    "success": "小说项目创建成功",
+    "error": {
+      "title": "创建小说项目失败",
+      "description": "请稍后重试。",
+      "unauthorized": "登录状态已失效，请重新登录。"
+    }
+  },
   "detail": {
     "metadata": {
       "title": "小说项目详情",

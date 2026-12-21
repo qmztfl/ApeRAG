@@ -25,11 +25,13 @@ import {
   CircleAlert,
   Inbox,
   LoaderCircle,
+  Plus,
   RotateCw,
 } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { NovelProjectCreateDialog } from './novel-project-create-dialog';
 
 type LoadStatus = 'loading' | 'success' | 'error';
 
@@ -58,6 +60,7 @@ export function NovelProjectList() {
   const [result, setResult] = useState<NovelProjectListResult | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [createOpen, setCreateOpen] = useState(false);
 
   const errorFallback = t('error.description');
 
@@ -105,6 +108,15 @@ export function NovelProjectList() {
   };
 
   const handleRetry = () => {
+    setReloadKey((key) => key + 1);
+  };
+
+  const handleCreated = () => {
+    // New projects are DRAFT, so clear any filter and return to the first page
+    // to make sure the created project is visible in the refreshed list.
+    setCreateOpen(false);
+    setStatus(undefined);
+    setPage(1);
     setReloadKey((key) => key + 1);
   };
 
@@ -240,35 +252,47 @@ export function NovelProjectList() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div
-        role="group"
-        aria-label={t('filters.status')}
-        className="flex flex-wrap items-center gap-2"
-      >
-        <Button
-          type="button"
-          size="sm"
-          variant={status === undefined ? 'default' : 'outline'}
-          aria-pressed={status === undefined}
-          onClick={() => handleStatusChange(undefined)}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="group"
+          aria-label={t('filters.status')}
+          className="flex flex-wrap items-center gap-2"
         >
-          {t('status.all')}
-        </Button>
-        {PROJECT_STATUSES.map((value) => (
           <Button
-            key={value}
             type="button"
             size="sm"
-            variant={status === value ? 'default' : 'outline'}
-            aria-pressed={status === value}
-            onClick={() => handleStatusChange(value)}
+            variant={status === undefined ? 'default' : 'outline'}
+            aria-pressed={status === undefined}
+            onClick={() => handleStatusChange(undefined)}
           >
-            {t(`status.${value}`)}
+            {t('status.all')}
           </Button>
-        ))}
+          {PROJECT_STATUSES.map((value) => (
+            <Button
+              key={value}
+              type="button"
+              size="sm"
+              variant={status === value ? 'default' : 'outline'}
+              aria-pressed={status === value}
+              onClick={() => handleStatusChange(value)}
+            >
+              {t(`status.${value}`)}
+            </Button>
+          ))}
+        </div>
+        <Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus />
+          {t('create.button')}
+        </Button>
       </div>
 
       {renderContent()}
+
+      <NovelProjectCreateDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onCreated={handleCreated}
+      />
     </div>
   );
 }

@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const get = vi.hoisted(() => vi.fn());
+const post = vi.hoisted(() => vi.fn());
 
-vi.mock('axios', () => ({ default: { get } }));
+vi.mock('axios', () => ({ default: { get, post } }));
 
 import {
+  createNovelProject,
   getNovelProject,
   listNovelProjects,
   NOVEL_PROJECTS_PAGE_SIZE,
@@ -89,5 +91,35 @@ describe('getNovelProject', () => {
       signal: undefined,
     });
     expect(result.id).toBe('np-1');
+  });
+});
+
+describe('createNovelProject', () => {
+  beforeEach(() => {
+    post.mockReset();
+  });
+
+  it('posts the payload to the project collection endpoint', async () => {
+    const payload = {
+      title: 'Alpha',
+      description: 'A story',
+      genre: 'fantasy',
+      settings: { tone: 'dark' },
+    };
+    post.mockResolvedValue({ data: { id: 'np-1', ...payload } });
+
+    const result = await createNovelProject(payload);
+
+    expect(post).toHaveBeenCalledWith('/api/v1/novel/projects', payload, {
+      timeout: 15000,
+    });
+    expect(result.id).toBe('np-1');
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    post.mockRejectedValue(error);
+
+    await expect(createNovelProject({ title: 'Alpha' })).rejects.toBe(error);
   });
 });
