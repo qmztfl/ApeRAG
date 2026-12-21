@@ -28,6 +28,8 @@ import {
 import { CircleAlert, Inbox, LoaderCircle, RotateCw } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import { useEffect, useState } from 'react';
+import type { CandidateReviewMode } from './candidate-review-dialog';
+import { CandidateReviewDialog } from './candidate-review-dialog';
 
 const PAGE_SIZE = 20;
 
@@ -88,6 +90,10 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
   const [status, setStatus] = useState<LoadStatus>('loading');
   const [errorMessage, setErrorMessage] = useState('');
   const [result, setResult] = useState<CandidateResult | null>(null);
+  const [reviewTarget, setReviewTarget] = useState<{
+    candidate: NovelCandidate;
+    mode: CandidateReviewMode;
+  } | null>(null);
 
   const errorFallback = t('error.description');
 
@@ -113,6 +119,12 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
     )
       .then((data) => {
         if (!active) return;
+        // A review can remove the last item of a page (the default filter is
+        // CANDIDATE); fall back one page instead of showing an empty page.
+        if (data.items.length === 0 && data.page > 1) {
+          setPage(data.page - 1);
+          return;
+        }
         setResult(data);
         setStatus('success');
       })
@@ -169,6 +181,10 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
   };
 
   const handleRetry = () => {
+    setReloadKey((key) => key + 1);
+  };
+
+  const handleReviewed = () => {
     setReloadKey((key) => key + 1);
   };
 
@@ -294,6 +310,7 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
                 <TableHead>{t('columns.confidence')}</TableHead>
                 <TableHead>{t('columns.evidence')}</TableHead>
                 <TableHead>{t('columns.created_at')}</TableHead>
+                <TableHead>{t('columns.actions')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -310,6 +327,43 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
                   <TableCell>{renderEvidence(item)}</TableCell>
                   <TableCell className="text-muted-foreground text-sm whitespace-nowrap">
                     {format.dateTime(new Date(item.gmt_created), 'medium')}
+                  </TableCell>
+                  <TableCell>
+                    {item.review_status === 'CANDIDATE' ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Button
+                          size="sm"
+                          onClick={() =>
+                            setReviewTarget({
+                              candidate: item,
+                              mode: 'confirm',
+                            })
+                          }
+                        >
+                          {t('actions.confirm')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            setReviewTarget({ candidate: item, mode: 'edit' })
+                          }
+                        >
+                          {t('actions.edit_confirm')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          onClick={() =>
+                            setReviewTarget({ candidate: item, mode: 'reject' })
+                          }
+                        >
+                          {t('actions.reject')}
+                        </Button>
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">--</span>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
@@ -428,6 +482,20 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
       </div>
 
       {renderLoadStatus()}
+
+      {reviewTarget ? (
+        <CandidateReviewDialog
+          key={`${reviewTarget.mode}-${reviewTarget.candidate.id}`}
+          projectId={projectId}
+          candidate={reviewTarget.candidate}
+          mode={reviewTarget.mode}
+          onOpenChange={(open) => {
+            if (!open) setReviewTarget(null);
+          }}
+          onReviewed={handleReviewed}
+          onRefresh={handleRetry}
+        />
+      ) : null}
     </div>
   );
 }

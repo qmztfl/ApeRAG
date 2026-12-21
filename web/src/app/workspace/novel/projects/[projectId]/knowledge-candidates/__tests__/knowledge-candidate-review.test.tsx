@@ -9,12 +9,18 @@ import type {
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
+  review: vi.fn(),
 }));
 
-vi.mock('@/lib/api/novel-knowledge', () => ({
-  listNovelKnowledgeCandidates: mocks.list,
-  getNovelApiErrorMessage: (_error: unknown, fallback: string) => fallback,
-}));
+vi.mock('@/lib/api/novel-knowledge', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/lib/api/novel-knowledge')>();
+  return {
+    ...actual,
+    listNovelKnowledgeCandidates: mocks.list,
+    reviewNovelKnowledgeCandidate: mocks.review,
+  };
+});
 
 const translations = vi.hoisted(() => ({
   t: (key: string) => key,
@@ -54,7 +60,7 @@ const entityCandidate: NovelEntityCandidate = {
     },
   ],
   name: 'Alpha',
-  entity_type: 'PERSON',
+  entity_type: 'CHARACTER',
   description: null,
   confidence: 0.75,
   reviewed_by: null,
@@ -100,6 +106,7 @@ function queryResult<T>(
 describe('KnowledgeCandidateReview', () => {
   beforeEach(() => {
     mocks.list.mockReset();
+    mocks.review.mockReset();
   });
 
   it('shows the loading state while the first request is pending', () => {
@@ -117,7 +124,7 @@ describe('KnowledgeCandidateReview', () => {
     render(<KnowledgeCandidateReview projectId="proj-1" />);
 
     expect(await screen.findByText('Alpha')).toBeInTheDocument();
-    expect(screen.getByText('PERSON')).toBeInTheDocument();
+    expect(screen.getByText('CHARACTER')).toBeInTheDocument();
     expect(screen.getByText('75%')).toBeInTheDocument();
     expect(screen.getByText('Alpha appeared.')).toBeInTheDocument();
     expect(screen.getByText('Chapter One')).toBeInTheDocument();
@@ -243,5 +250,47 @@ describe('KnowledgeCandidateReview', () => {
 
     expect(await screen.findByText('Alpha')).toBeInTheDocument();
     expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  it('hides review actions for candidates that are not CANDIDATE', async () => {
+    mocks.list.mockResolvedValue(
+      queryResult([{ ...entityCandidate, review_status: 'CONFIRMED' }]),
+    );
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    expect(
+      screen.queryByRole('button', { name: 'actions.confirm' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'actions.edit_confirm' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'actions.reject' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('refreshes the list after a successful review', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+    mocks.review.mockResolvedValue({
+      candidate_type: 'entity',
+      id: 'entity-1',
+      project_id: 'proj-1',
+      review_status: 'CONFIRMED',
+      row_version: 2,
+      decision: 'CONFIRM',
+    });
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'actions.confirm' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review.confirm_submit' }),
+    );
+
+    await waitFor(() => expect(mocks.review).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
   });
 });

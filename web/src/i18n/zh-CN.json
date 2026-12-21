@@ -506,7 +506,62 @@
       "review_status": "审核状态",
       "confidence": "置信度",
       "evidence": "证据摘要",
-      "created_at": "创建时间"
+      "created_at": "创建时间",
+      "actions": "操作"
+    },
+    "actions": {
+      "confirm": "确认",
+      "edit_confirm": "编辑并确认",
+      "reject": "驳回"
+    },
+    "review": {
+      "confirm_title": "确认候选",
+      "confirm_description": "确认将“{name}”转为正式知识？",
+      "confirm_submit": "确认",
+      "reject_title": "驳回候选",
+      "reject_description": "确认驳回“{name}”？候选会以已驳回状态保留。",
+      "reject_submit": "驳回",
+      "edit_title": "编辑并确认候选",
+      "edit_description": "修改“{name}”的字段，并在同一次请求中确认该候选。",
+      "edit_submit": "保存并确认",
+      "cancel": "取消",
+      "note_label": "审核备注（可选）",
+      "note_placeholder": "说明确认或驳回该候选的原因",
+      "success": "审核成功",
+      "error_title": "审核失败",
+      "error_description": "请稍后重试。",
+      "no_changes": "请至少修改一个字段后再确认。",
+      "conflict_title": "候选数据已变更",
+      "conflict_description": "该候选已被其他审核操作修改。请刷新列表后重新审核。",
+      "conflict_refresh": "刷新列表",
+      "unauthorized_title": "登录状态已失效",
+      "unauthorized_description": "登录状态已失效，请重新登录后重试。",
+      "forbidden_title": "无权限操作",
+      "forbidden_description": "你没有权限审核该候选。",
+      "not_found_title": "候选不存在",
+      "not_found_description": "该候选已不存在或不可访问。"
+    },
+    "fields": {
+      "name": "名称",
+      "entity_type": "实体类型",
+      "description": "描述",
+      "attributes": "属性（JSON）",
+      "attributes_hint": "留空表示保持现有属性；列表接口不会返回该字段。",
+      "confidence": "置信度",
+      "confidence_hint": "取值范围为 0 到 1。",
+      "alias_text": "别名文本",
+      "alias_type": "别名类型",
+      "context_hint": "上下文提示",
+      "properties": "属性（JSON）",
+      "properties_hint": "留空表示保持现有属性；列表接口不会返回该字段。",
+      "story_time_end": "故事时间终点",
+      "story_time_note": "故事时间备注"
+    },
+    "validation": {
+      "required": "该字段不能为空。",
+      "json_object": "请输入合法的 JSON 对象。",
+      "confidence": "置信度必须是 0 到 1 之间的数字。",
+      "max_length": "该字段长度超出限制。"
     },
     "total": "共 {total} 条候选",
     "evidence": {

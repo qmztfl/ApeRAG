@@ -503,7 +503,62 @@
       "review_status": "Review status",
       "confidence": "Confidence",
       "evidence": "Evidence",
-      "created_at": "Created at"
+      "created_at": "Created at",
+      "actions": "Actions"
+    },
+    "actions": {
+      "confirm": "Confirm",
+      "edit_confirm": "Edit & confirm",
+      "reject": "Reject"
+    },
+    "review": {
+      "confirm_title": "Confirm candidate",
+      "confirm_description": "Confirm \"{name}\" as formal knowledge?",
+      "confirm_submit": "Confirm",
+      "reject_title": "Reject candidate",
+      "reject_description": "Reject \"{name}\"? The candidate stays in the list as rejected.",
+      "reject_submit": "Reject",
+      "edit_title": "Edit & confirm candidate",
+      "edit_description": "Edit the fields of \"{name}\" and confirm the candidate in one request.",
+      "edit_submit": "Save & confirm",
+      "cancel": "Cancel",
+      "note_label": "Review note (optional)",
+      "note_placeholder": "Why is this candidate confirmed or rejected?",
+      "success": "Candidate reviewed",
+      "error_title": "Review failed",
+      "error_description": "Please try again.",
+      "no_changes": "Change at least one field before confirming.",
+      "conflict_title": "Candidate changed",
+      "conflict_description": "Another review changed this candidate. Refresh the list and review it again.",
+      "conflict_refresh": "Refresh list",
+      "unauthorized_title": "Session expired",
+      "unauthorized_description": "Your session is no longer valid. Sign in again and retry.",
+      "forbidden_title": "Permission denied",
+      "forbidden_description": "You do not have permission to review this candidate.",
+      "not_found_title": "Candidate not found",
+      "not_found_description": "The candidate no longer exists or is not accessible."
+    },
+    "fields": {
+      "name": "Name",
+      "entity_type": "Entity type",
+      "description": "Description",
+      "attributes": "Attributes (JSON)",
+      "attributes_hint": "Leave empty to keep the current attributes. The list API does not return them.",
+      "confidence": "Confidence",
+      "confidence_hint": "A number between 0 and 1.",
+      "alias_text": "Alias text",
+      "alias_type": "Alias type",
+      "context_hint": "Context hint",
+      "properties": "Properties (JSON)",
+      "properties_hint": "Leave empty to keep the current properties. The list API does not return them.",
+      "story_time_end": "Story time end",
+      "story_time_note": "Story time note"
+    },
+    "validation": {
+      "required": "This field is required.",
+      "json_object": "Enter a valid JSON object.",
+      "confidence": "Confidence must be a number between 0 and 1.",
+      "max_length": "This field is too long."
     },
     "total": "{total} candidate(s)",
     "evidence": {
