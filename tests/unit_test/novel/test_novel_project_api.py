@@ -25,11 +25,22 @@ models are the real implementations.
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import select
 
 from aperag.db.models import Role, User
 from aperag.exception_handlers import register_exception_handlers
 from aperag.exceptions import NovelProjectNotFoundException
-from aperag.novel.models import NovelProject, NovelProjectStatus
+from aperag.novel.content_store import NovelContentStore
+from aperag.novel.models import (
+    ChapterRevision,
+    NovelChapter,
+    NovelProject,
+    NovelProjectStatus,
+)
+from aperag.objectstore.local import AsyncLocal, LocalConfig
+from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService
+from aperag.service.chapter_revision_service import ChapterRevisionService
+from aperag.service.novel_chapter_service import NovelChapterService
 from aperag.service.novel_project_service import NovelProjectService
 from aperag.views.auth import required_user
 from aperag.views.novel import get_novel_project_service
@@ -78,6 +89,26 @@ def _login(app: FastAPI, user_id: str = USER) -> None:
 @pytest.fixture
 def project_service(novel_session):
     return NovelProjectService(session=novel_session)
+
+
+@pytest.fixture
+def content_store(tmp_path):
+    return NovelContentStore(store=AsyncLocal(LocalConfig(root_dir=str(tmp_path))))
+
+
+@pytest.fixture
+def chapter_service(novel_session):
+    return NovelChapterService(session=novel_session)
+
+
+@pytest.fixture
+def revision_service(novel_session, content_store):
+    sync_service = ChapterDocumentSyncService(session=novel_session, content_store=content_store)
+    return ChapterRevisionService(
+        session=novel_session,
+        content_store=content_store,
+        document_sync_service=sync_service,
+    )
 
 
 async def _make_project(project_service, user_id=USER, title="Novel", **kwargs):
@@ -395,6 +426,116 @@ async def test_update_project_rejects_non_owner(client, app, project_service):
     assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
     stored = await project_service.get_project(project.id, USER)
     assert stored.title == "Alpha"
+
+
+# --------------------------------------------------------------------------- #
+# Project deletion
+# --------------------------------------------------------------------------- #
+async def test_delete_project_soft_deletes_and_hides_it(client, app, project_service, novel_session):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    response = await client.delete(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+    listed = await client.get(PROJECTS_PATH)
+    assert listed.json()["total"] == 0
+
+    detail = await client.get(f"{PROJECTS_PATH}/{project.id}")
+    assert detail.status_code == 404
+    assert detail.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+    result = await novel_session.execute(select(NovelProject).where(NovelProject.id == project.id))
+    stored = result.scalars().first()
+    assert stored is not None
+    assert stored.gmt_deleted is not None
+
+
+async def test_delete_project_twice_returns_404(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    first = await client.delete(f"{PROJECTS_PATH}/{project.id}")
+    second = await client.delete(f"{PROJECTS_PATH}/{project.id}")
+
+    assert first.status_code == 204
+    assert second.status_code == 404
+    assert second.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+
+async def test_delete_project_requires_authentication(client, project_service):
+    project = await _make_project(project_service, title="Alpha")
+
+    response = await client.delete(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 401
+    stored = await project_service.get_project(project.id, USER)
+    assert stored.gmt_deleted is None
+
+
+async def test_delete_project_missing_returns_404(client, app):
+    _login(app)
+
+    response = await client.delete(f"{PROJECTS_PATH}/npmissing")
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+
+async def test_delete_project_rejects_non_owner(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app, OTHER_USER)
+
+    response = await client.delete(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 404
+    stored = await project_service.get_project(project.id, USER)
+    assert stored.gmt_deleted is None
+    assert stored.title == "Alpha"
+
+
+async def test_delete_project_cannot_target_another_owner(client, app, project_service):
+    foreign = await _make_project(project_service, user_id=OTHER_USER, title="Other")
+    _login(app)
+
+    response = await client.delete(f"{PROJECTS_PATH}/{foreign.id}", params={"user_id": OTHER_USER})
+
+    assert response.status_code == 404
+    stored = await project_service.get_project(foreign.id, OTHER_USER)
+    assert stored.gmt_deleted is None
+
+
+async def test_delete_project_preserves_chapters_and_revisions(
+    client,
+    app,
+    project_service,
+    chapter_service,
+    revision_service,
+    novel_session,
+):
+    project = await _make_project(project_service, title="Alpha")
+    chapter = await chapter_service.create_chapter(project.id, USER, title="Chapter 1")
+    revision = await revision_service.save_revision(chapter.id, USER, "Hello world")
+    _login(app)
+
+    response = await client.delete(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 204
+
+    chapters = (
+        (await novel_session.execute(select(NovelChapter).where(NovelChapter.project_id == project.id))).scalars().all()
+    )
+    revisions = (
+        (await novel_session.execute(select(ChapterRevision).where(ChapterRevision.id == revision.id))).scalars().all()
+    )
+
+    assert len(chapters) == 1
+    assert chapters[0].gmt_deleted is None
+    assert chapters[0].current_revision_id == revision.id
+    assert len(revisions) == 1
+    assert revisions[0].id == revision.id
 
 
 # --------------------------------------------------------------------------- #

@@ -239,6 +239,21 @@ async def update_novel_project_view(
     )
 
 
+@router.delete(
+    "/novel/projects/{project_id}",
+    status_code=204,
+    tags=["novel"],
+    summary="Delete a novel project",
+)
+async def delete_novel_project_view(
+    request: Request,
+    project_id: str,
+    user: User = Depends(required_user),
+    service: NovelProjectService = Depends(get_novel_project_service),
+) -> None:
+    await service.delete_project(project_id, str(user.id))
+
+
 @router.get(
     "/novel/projects/{project_id}/knowledge/entities",
     tags=["novel"],
