@@ -86,6 +86,15 @@ class NovelProjectDetail(NovelProjectItem):
     settings: dict[str, Any] = Field(default_factory=dict)
 
 
+class NovelProjectCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=256)
+    description: Optional[str] = None
+    genre: Optional[str] = Field(default=None, max_length=64)
+    settings: Optional[dict[str, Any]] = None
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -118,6 +127,31 @@ def _project_settings(project) -> dict[str, Any]:
     """Normalize historical NULL / non-object settings to an empty object."""
     settings = project.settings
     return dict(settings) if isinstance(settings, dict) else {}
+
+
+@router.post(
+    "/novel/projects",
+    tags=["novel"],
+    summary="Create a novel project",
+)
+async def create_novel_project_view(
+    request: Request,
+    payload: NovelProjectCreate,
+    user: User = Depends(required_user),
+    service: NovelProjectService = Depends(get_novel_project_service),
+) -> NovelProjectDetail:
+    project = await service.create_project(
+        user_id=str(user.id),
+        title=payload.title,
+        description=payload.description,
+        genre=payload.genre,
+        settings=payload.settings,
+    )
+    item = _project_item(project)
+    return NovelProjectDetail(
+        **item.model_dump(),
+        settings=_project_settings(project),
+    )
 
 
 @router.get(

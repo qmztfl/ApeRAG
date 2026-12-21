@@ -28,6 +28,7 @@ from fastapi import FastAPI
 
 from aperag.db.models import Role, User
 from aperag.exception_handlers import register_exception_handlers
+from aperag.exceptions import NovelProjectNotFoundException
 from aperag.novel.models import NovelProject, NovelProjectStatus
 from aperag.service.novel_project_service import NovelProjectService
 from aperag.views.auth import required_user
@@ -81,6 +82,120 @@ def project_service(novel_session):
 
 async def _make_project(project_service, user_id=USER, title="Novel", **kwargs):
     return await project_service.create_project(user_id=user_id, title=title, **kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# Project creation
+# --------------------------------------------------------------------------- #
+async def test_create_project_returns_created_project(client, app, project_service):
+    _login(app)
+
+    response = await client.post(
+        PROJECTS_PATH,
+        json={
+            "title": "  Alpha  ",
+            "description": "A story",
+            "genre": "fantasy",
+            "settings": {"tone": "dark", "nested": {"level": 2}},
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"].startswith("np")
+    assert body["title"] == "Alpha"
+    assert body["description"] == "A story"
+    assert body["genre"] == "fantasy"
+    assert body["status"] == "DRAFT"
+    assert body["collection_id"] is None
+    assert body["settings"] == {"tone": "dark", "nested": {"level": 2}}
+    assert body["gmt_created"]
+    assert body["gmt_updated"]
+    assert "user_id" not in body
+    assert "gmt_deleted" not in body
+
+    stored = await project_service.get_project(body["id"], USER)
+    assert stored.user_id == USER
+    with pytest.raises(NovelProjectNotFoundException):
+        await project_service.get_project(body["id"], OTHER_USER)
+
+    detail = await client.get(f"{PROJECTS_PATH}/{body['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["id"] == body["id"]
+
+
+async def test_create_project_with_only_title_uses_defaults(client, app):
+    _login(app)
+
+    response = await client.post(PROJECTS_PATH, json={"title": "Minimal"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["description"] is None
+    assert body["genre"] is None
+    assert body["settings"] == {}
+    assert body["status"] == "DRAFT"
+
+
+async def test_create_project_requires_authentication(client):
+    response = await client.post(PROJECTS_PATH, json={"title": "Alpha"})
+
+    assert response.status_code == 401
+
+
+async def test_create_project_requires_title(client, app):
+    _login(app)
+
+    missing = await client.post(PROJECTS_PATH, json={"description": "No title"})
+    empty = await client.post(PROJECTS_PATH, json={"title": ""})
+    whitespace = await client.post(PROJECTS_PATH, json={"title": "   "})
+    too_long = await client.post(PROJECTS_PATH, json={"title": "x" * 257})
+
+    assert missing.status_code == 422
+    assert empty.status_code == 422
+    assert whitespace.status_code == 400
+    assert whitespace.json()["error_code"] == "INVALID_PARAMETER"
+    assert too_long.status_code == 422
+
+
+async def test_create_project_ignores_attempts_to_set_other_owner(client, app, project_service):
+    _login(app)
+
+    response = await client.post(
+        PROJECTS_PATH,
+        json={"title": "Steal", "user_id": OTHER_USER},
+    )
+
+    assert response.status_code == 422
+    _, other_total = await project_service.list_projects(OTHER_USER)
+    assert other_total == 0
+
+
+async def test_create_project_rejects_client_controlled_status(client, app):
+    _login(app)
+
+    response = await client.post(
+        PROJECTS_PATH,
+        json={"title": "Alpha", "status": "ACTIVE"},
+    )
+
+    assert response.status_code == 422
+
+
+async def test_create_project_rejects_invalid_settings(client, app):
+    _login(app)
+
+    as_list = await client.post(
+        PROJECTS_PATH,
+        json={"title": "Alpha", "settings": ["not", "an", "object"]},
+    )
+    as_string = await client.post(
+        PROJECTS_PATH,
+        json={"title": "Alpha", "settings": "dark"},
+    )
+
+    assert as_list.status_code == 422
+    assert as_string.status_code == 422
 
 
 # --------------------------------------------------------------------------- #

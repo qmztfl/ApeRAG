@@ -147,6 +147,19 @@ async def test_project_update_and_soft_delete(project_service):
         await project_service.delete_project(project.id, "user1")
 
 
+async def test_project_create_validates_and_trims_title(project_service):
+    project = await project_service.create_project("user1", "  Alpha  ")
+
+    assert project.title == "Alpha"
+    assert project.description is None
+    assert project.genre is None
+    assert project.settings == {}
+    assert project.status in ("DRAFT", NovelProjectStatus.DRAFT)
+
+    with pytest.raises(ValidationException):
+        await project_service.create_project("user1", "   ")
+
+
 async def test_project_list_page_metadata_and_validation(project_service):
     empty = await project_service.list_projects_page("user1")
     assert empty.items == []
