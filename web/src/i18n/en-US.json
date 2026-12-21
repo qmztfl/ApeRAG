@@ -472,6 +472,59 @@
       "help": "Clearing selection will delete the default model configuration for this scenario"
     }
   },
+  "page_novel_knowledge": {
+    "metadata": {
+      "title": "Novel Knowledge Candidates",
+      "description": "Browse and filter the entities, aliases and relationships extracted from this novel project, then review the AI-generated knowledge candidates."
+    },
+    "tabs": {
+      "entity": "Entities",
+      "alias": "Aliases",
+      "relationship": "Relationships"
+    },
+    "filters": {
+      "review_status": "Review status",
+      "chapter_id": "Chapter ID",
+      "revision_id": "Revision ID",
+      "evidence_id": "Evidence ID",
+      "apply": "Apply filters",
+      "reset": "Reset"
+    },
+    "review_status": {
+      "all": "All",
+      "CANDIDATE": "Candidate",
+      "CONFIRMED": "Confirmed",
+      "REJECTED": "Rejected",
+      "MERGED": "Merged"
+    },
+    "columns": {
+      "name": "Name",
+      "type": "Type",
+      "review_status": "Review status",
+      "confidence": "Confidence",
+      "evidence": "Evidence",
+      "created_at": "Created at"
+    },
+    "total": "{total} candidate(s)",
+    "evidence": {
+      "more": "+{count} more"
+    },
+    "pagination": {
+      "summary": "Page {page} of {total_pages} · {total} item(s)",
+      "previous": "Previous",
+      "next": "Next"
+    },
+    "loading": "Loading knowledge candidates...",
+    "empty": {
+      "title": "No knowledge candidates",
+      "description": "No candidates match the current filters."
+    },
+    "error": {
+      "title": "Failed to load knowledge candidates",
+      "description": "Please try again.",
+      "retry": "Retry"
+    }
+  },
   "page_prompts": {
     "metadata": {
       "title": "Prompt Management",

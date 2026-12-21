@@ -1,0 +1,247 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type {
+  NovelAliasCandidate,
+  NovelCandidateQueryResult,
+  NovelEntityCandidate,
+} from '@/lib/api/novel-knowledge';
+
+const mocks = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+
+vi.mock('@/lib/api/novel-knowledge', () => ({
+  listNovelKnowledgeCandidates: mocks.list,
+  getNovelApiErrorMessage: (_error: unknown, fallback: string) => fallback,
+}));
+
+const translations = vi.hoisted(() => ({
+  t: (key: string) => key,
+  format: {
+    dateTime: (value: Date | string) => new Date(value).toISOString(),
+  },
+}));
+
+vi.mock('next-intl', () => ({
+  useTranslations: () => translations.t,
+  useFormatter: () => translations.format,
+}));
+
+import { KnowledgeCandidateReview } from '../knowledge-candidate-review';
+
+const entityCandidate: NovelEntityCandidate = {
+  candidate_type: 'entity',
+  id: 'entity-1',
+  review_status: 'CANDIDATE',
+  row_version: 1,
+  gmt_created: '2026-12-20T10:00:00Z',
+  evidence_count: 1,
+  evidence: [
+    {
+      evidence_id: 'evidence-1',
+      chapter_id: 'chapter-1',
+      chapter_title: 'Chapter One',
+      revision_id: 'revision-1',
+      revision_number: 1,
+      evidence_type: 'QUOTE',
+      analysis_source: 'AI',
+      link_type: 'DIRECT',
+      quote: 'Alpha appeared.',
+      span_start: 0,
+      span_end: 15,
+      validity_status: 'VALID',
+    },
+  ],
+  name: 'Alpha',
+  entity_type: 'PERSON',
+  description: null,
+  confidence: 0.75,
+  reviewed_by: null,
+  reviewed_at: null,
+  review_note: null,
+};
+
+const aliasCandidate: NovelAliasCandidate = {
+  candidate_type: 'alias',
+  id: 'alias-1',
+  review_status: 'CANDIDATE',
+  row_version: 1,
+  gmt_created: '2026-12-20T11:00:00Z',
+  evidence_count: 0,
+  evidence: [],
+  entity_id: 'entity-1',
+  entity_name: 'Alpha',
+  alias_text: 'Little A',
+  alias_type: 'NICKNAME',
+  description: null,
+  context_hint: null,
+  state: 'ACTIVE',
+};
+
+function queryResult<T>(
+  items: T[],
+  overrides: Partial<NovelCandidateQueryResult<T>> = {},
+): NovelCandidateQueryResult<T> {
+  return {
+    candidate_type: 'entity',
+    review_status: 'CANDIDATE',
+    items,
+    total: items.length,
+    page: 1,
+    page_size: 20,
+    total_pages: 1,
+    has_next: false,
+    has_prev: false,
+    ...overrides,
+  };
+}
+
+describe('KnowledgeCandidateReview', () => {
+  beforeEach(() => {
+    mocks.list.mockReset();
+  });
+
+  it('shows the loading state while the first request is pending', () => {
+    mocks.list.mockReturnValue(new Promise(() => {}));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+
+    expect(screen.getByText('loading')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+  });
+
+  it('loads entities for the current project and renders the core fields', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+
+    expect(await screen.findByText('Alpha')).toBeInTheDocument();
+    expect(screen.getByText('PERSON')).toBeInTheDocument();
+    expect(screen.getByText('75%')).toBeInTheDocument();
+    expect(screen.getByText('Alpha appeared.')).toBeInTheDocument();
+    expect(screen.getByText('Chapter One')).toBeInTheDocument();
+    expect(
+      screen.getAllByText('review_status.CANDIDATE').length,
+    ).toBeGreaterThan(0);
+    expect(mocks.list).toHaveBeenCalledWith(
+      'proj-1',
+      'entity',
+      expect.objectContaining({
+        review_status: 'CANDIDATE',
+        page: 1,
+        page_size: 20,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('reloads the list when the candidate type changes', async () => {
+    mocks.list.mockResolvedValue(queryResult([aliasCandidate]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Little A');
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'tabs.alias' }), {
+      button: 0,
+    });
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'alias',
+        expect.objectContaining({ page: 1 }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it('reloads the list when the review status filter changes', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review_status.REJECTED' }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'entity',
+        expect.objectContaining({ review_status: 'REJECTED', page: 1 }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it('sends the chapter filter to the backend', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.change(screen.getByLabelText('filters.chapter_id'), {
+      target: { value: 'chapter-1' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'filters.apply' }));
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'entity',
+        expect.objectContaining({ chapter_id: 'chapter-1', page: 1 }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it('uses backend pagination when moving to the next page', async () => {
+    mocks.list.mockResolvedValue(
+      queryResult([entityCandidate], {
+        total: 40,
+        total_pages: 2,
+        has_next: true,
+      }),
+    );
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'pagination.next' }));
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'proj-1',
+        'entity',
+        expect.objectContaining({ page: 2 }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it('shows the empty state when no candidates match', async () => {
+    mocks.list.mockResolvedValue(queryResult([]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+
+    expect(await screen.findByText('empty.title')).toBeInTheDocument();
+    expect(screen.getByText('empty.description')).toBeInTheDocument();
+  });
+
+  it('shows an error and retries the request', async () => {
+    mocks.list
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockResolvedValueOnce(queryResult([entityCandidate]));
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+
+    expect(await screen.findByText('error.title')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'error.retry' }));
+
+    expect(await screen.findByText('Alpha')).toBeInTheDocument();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+});
