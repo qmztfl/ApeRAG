@@ -63,6 +63,30 @@
       "unauthorized": "登录状态已失效，请重新登录。"
     }
   },
+  "edit": {
+    "button": "编辑项目",
+    "title": "编辑小说项目",
+    "description": "修改项目的基础信息。",
+    "fields": {
+      "title": "项目标题",
+      "description": "项目简介",
+      "genre": "小说类型"
+    },
+    "validation": {
+      "title_required": "请输入项目标题。",
+      "title_too_long": "标题不能超过 256 个字符。",
+      "genre_too_long": "类型不能超过 64 个字符。"
+    },
+    "save": "保存",
+    "saving": "保存中…",
+    "cancel": "取消",
+    "success": "小说项目已更新",
+    "error": {
+      "title": "保存小说项目失败",
+      "description": "请稍后重试。",
+      "unauthorized": "登录状态已失效，请重新登录。"
+    }
+  },
   "detail": {
     "metadata": {
       "title": "小说项目详情",

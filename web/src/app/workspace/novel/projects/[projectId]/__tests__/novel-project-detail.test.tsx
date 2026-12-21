@@ -5,6 +5,7 @@ import type { NovelProjectDetail as NovelProjectDetailData } from '@/lib/api/nov
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
+  update: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -13,6 +14,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
   return {
     ...actual,
     getNovelProject: mocks.get,
+    updateNovelProject: mocks.update,
   };
 });
 
@@ -45,6 +47,7 @@ const project: NovelProjectDetailData = {
 describe('NovelProjectDetail', () => {
   beforeEach(() => {
     mocks.get.mockReset();
+    mocks.update.mockReset();
   });
 
   it('shows a loading state before the project is fetched', () => {
@@ -151,5 +154,32 @@ describe('NovelProjectDetail', () => {
         expect.any(AbortSignal),
       ),
     );
+  });
+
+  it('opens the edit dialog and shows the saved project data', async () => {
+    mocks.get.mockResolvedValue(project);
+    mocks.update.mockResolvedValue({ ...project, title: 'Beta' });
+
+    render(<NovelProjectDetail projectId="project-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'edit.button' }));
+
+    expect(screen.getByLabelText('edit.fields.title')).toHaveValue('Alpha');
+
+    fireEvent.change(screen.getByLabelText('edit.fields.title'), {
+      target: { value: 'Beta' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'edit.save' }));
+
+    await waitFor(() =>
+      expect(mocks.update).toHaveBeenCalledWith('project-1', {
+        title: 'Beta',
+        description: 'A story about alpha.',
+        genre: 'fantasy',
+      }),
+    );
+    expect(await screen.findByText('Beta')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });

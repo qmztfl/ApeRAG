@@ -8,10 +8,17 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type { NovelProjectDetail as NovelProjectDetailData } from '@/lib/api/novel-projects';
 import { getNovelProject } from '@/lib/api/novel-projects';
-import { ArrowLeft, CircleAlert, LoaderCircle, RotateCw } from 'lucide-react';
+import {
+  ArrowLeft,
+  CircleAlert,
+  LoaderCircle,
+  Pencil,
+  RotateCw,
+} from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { NovelProjectEditDialog } from './novel-project-edit-dialog';
 
 type LoadStatus = 'loading' | 'success' | 'error' | 'not_found';
 
@@ -36,6 +43,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
   const [project, setProject] = useState<NovelProjectDetailData | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [editOpen, setEditOpen] = useState(false);
 
   const errorFallback = t('detail.error.description');
 
@@ -151,9 +159,20 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
             {project.description || t('detail.no_description')}
           </p>
         </div>
-        <Badge variant={statusVariant(project.status)}>
-          {t(`status.${project.status}`)}
-        </Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={statusVariant(project.status)}>
+            {t(`status.${project.status}`)}
+          </Badge>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setEditOpen(true)}
+          >
+            <Pencil />
+            {t('edit.button')}
+          </Button>
+        </div>
       </div>
 
       <Card className="gap-3 rounded-md">
@@ -216,6 +235,13 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
           )}
         </CardContent>
       </Card>
+
+      <NovelProjectEditDialog
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        project={project}
+        onUpdated={(updated) => setProject(updated)}
+      />
     </div>
   );
 }

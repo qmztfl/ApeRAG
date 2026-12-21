@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const get = vi.hoisted(() => vi.fn());
 const post = vi.hoisted(() => vi.fn());
+const patch = vi.hoisted(() => vi.fn());
 
-vi.mock('axios', () => ({ default: { get, post } }));
+vi.mock('axios', () => ({ default: { get, post, patch } }));
 
 import {
   createNovelProject,
@@ -12,6 +13,7 @@ import {
   NOVEL_PROJECTS_PAGE_SIZE,
   novelProjectPath,
   novelProjectsPath,
+  updateNovelProject,
 } from '../novel-projects';
 
 describe('novel project paths', () => {
@@ -121,5 +123,36 @@ describe('createNovelProject', () => {
     post.mockRejectedValue(error);
 
     await expect(createNovelProject({ title: 'Alpha' })).rejects.toBe(error);
+  });
+});
+
+describe('updateNovelProject', () => {
+  beforeEach(() => {
+    patch.mockReset();
+  });
+
+  it('patches the project with the supplied fields', async () => {
+    const payload = {
+      title: 'Beta',
+      description: null,
+      genre: 'mystery',
+    };
+    patch.mockResolvedValue({ data: { id: 'np-1', ...payload } });
+
+    const result = await updateNovelProject('np-1', payload);
+
+    expect(patch).toHaveBeenCalledWith('/api/v1/novel/projects/np-1', payload, {
+      timeout: 15000,
+    });
+    expect(result.title).toBe('Beta');
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    patch.mockRejectedValue(error);
+
+    await expect(updateNovelProject('np-1', { title: 'Beta' })).rejects.toBe(
+      error,
+    );
   });
 });

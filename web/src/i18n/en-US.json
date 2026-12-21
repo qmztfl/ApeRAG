@@ -827,6 +827,30 @@
         "unauthorized": "Your session has expired. Please sign in again."
       }
     },
+    "edit": {
+      "button": "Edit project",
+      "title": "Edit novel project",
+      "description": "Update the basic project information.",
+      "fields": {
+        "title": "Project title",
+        "description": "Description",
+        "genre": "Genre"
+      },
+      "validation": {
+        "title_required": "Please enter a project title.",
+        "title_too_long": "The title must be 256 characters or fewer.",
+        "genre_too_long": "The genre must be 64 characters or fewer."
+      },
+      "save": "Save",
+      "saving": "Saving…",
+      "cancel": "Cancel",
+      "success": "Novel project updated",
+      "error": {
+        "title": "Failed to save the novel project",
+        "description": "Please try again in a moment.",
+        "unauthorized": "Your session has expired. Please sign in again."
+      }
+    },
     "detail": {
       "metadata": {
         "title": "Novel Project",

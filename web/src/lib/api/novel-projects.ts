@@ -49,6 +49,13 @@ export interface NovelProjectCreatePayload {
   settings?: Record<string, unknown>;
 }
 
+export interface NovelProjectUpdatePayload {
+  title?: string;
+  description?: string | null;
+  genre?: string | null;
+  settings?: Record<string, unknown> | null;
+}
+
 const REQUEST_TIMEOUT_MS = 15000;
 
 export const NOVEL_PROJECTS_PAGE_SIZE = 20;
@@ -98,6 +105,21 @@ export async function createNovelProject(
   const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
   const response = await axios.post<NovelProjectDetail>(
     `${basePath}/api/v1${novelProjectsPath()}`,
+    payload,
+    {
+      timeout: REQUEST_TIMEOUT_MS,
+    },
+  );
+  return response.data;
+}
+
+export async function updateNovelProject(
+  projectId: string,
+  payload: NovelProjectUpdatePayload,
+): Promise<NovelProjectDetail> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.patch<NovelProjectDetail>(
+    `${basePath}/api/v1${novelProjectPath(projectId)}`,
     payload,
     {
       timeout: REQUEST_TIMEOUT_MS,
