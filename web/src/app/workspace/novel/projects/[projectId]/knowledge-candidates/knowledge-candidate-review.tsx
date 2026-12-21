@@ -14,12 +14,9 @@ import {
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type {
-  NovelAliasCandidate,
   NovelCandidateQueryResult,
-  NovelEntityCandidate,
   NovelKnowledgeCandidateType,
   NovelKnowledgeReviewStatus,
-  NovelRelationshipCandidate,
 } from '@/lib/api/novel-knowledge';
 import {
   getNovelApiErrorMessage,
@@ -28,8 +25,11 @@ import {
 import { CircleAlert, Inbox, LoaderCircle, RotateCw } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import { useEffect, useState } from 'react';
+import { CandidateDetailDialog } from './candidate-detail-dialog';
 import type { CandidateReviewMode } from './candidate-review-dialog';
 import { CandidateReviewDialog } from './candidate-review-dialog';
+import type { NovelCandidate } from './candidate-utils';
+import { reviewStatusVariant } from './candidate-utils';
 
 const PAGE_SIZE = 20;
 
@@ -46,31 +46,11 @@ const REVIEW_STATUSES: NovelKnowledgeReviewStatus[] = [
   'MERGED',
 ];
 
-type NovelCandidate =
-  | NovelEntityCandidate
-  | NovelAliasCandidate
-  | NovelRelationshipCandidate;
-
 type CandidateResult = NovelCandidateQueryResult<NovelCandidate>;
 
 type LoadStatus = 'loading' | 'success' | 'error';
 
 const EMPTY_FILTERS = { chapter_id: '', revision_id: '', evidence_id: '' };
-
-function reviewStatusVariant(
-  status: NovelKnowledgeReviewStatus,
-): 'default' | 'destructive' | 'secondary' | 'outline' {
-  switch (status) {
-    case 'CONFIRMED':
-      return 'default';
-    case 'REJECTED':
-      return 'destructive';
-    case 'MERGED':
-      return 'secondary';
-    default:
-      return 'outline';
-  }
-}
 
 export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
   const t = useTranslations('page_novel_knowledge');
@@ -94,6 +74,7 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
     candidate: NovelCandidate;
     mode: CandidateReviewMode;
   } | null>(null);
+  const [detailTarget, setDetailTarget] = useState<NovelCandidate | null>(null);
 
   const errorFallback = t('error.description');
 
@@ -127,6 +108,12 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
         }
         setResult(data);
         setStatus('success');
+        // Keep an open detail dialog in sync with the refreshed row. If the
+        // candidate no longer matches the current filter, close the detail.
+        setDetailTarget((current) => {
+          if (!current) return current;
+          return data.items.find((item) => item.id === current.id) ?? null;
+        });
       })
       .catch((error) => {
         if (!active || controller.signal.aborted) return;
@@ -329,41 +316,51 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
                     {format.dateTime(new Date(item.gmt_created), 'medium')}
                   </TableCell>
                   <TableCell>
-                    {item.review_status === 'CANDIDATE' ? (
-                      <div className="flex flex-wrap items-center gap-1">
-                        <Button
-                          size="sm"
-                          onClick={() =>
-                            setReviewTarget({
-                              candidate: item,
-                              mode: 'confirm',
-                            })
-                          }
-                        >
-                          {t('actions.confirm')}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            setReviewTarget({ candidate: item, mode: 'edit' })
-                          }
-                        >
-                          {t('actions.edit_confirm')}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={() =>
-                            setReviewTarget({ candidate: item, mode: 'reject' })
-                          }
-                        >
-                          {t('actions.reject')}
-                        </Button>
-                      </div>
-                    ) : (
-                      <span className="text-muted-foreground">--</span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setDetailTarget(item)}
+                      >
+                        {t('actions.details')}
+                      </Button>
+                      {item.review_status === 'CANDIDATE' ? (
+                        <>
+                          <Button
+                            size="sm"
+                            onClick={() =>
+                              setReviewTarget({
+                                candidate: item,
+                                mode: 'confirm',
+                              })
+                            }
+                          >
+                            {t('actions.confirm')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              setReviewTarget({ candidate: item, mode: 'edit' })
+                            }
+                          >
+                            {t('actions.edit_confirm')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() =>
+                              setReviewTarget({
+                                candidate: item,
+                                mode: 'reject',
+                              })
+                            }
+                          >
+                            {t('actions.reject')}
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
                   </TableCell>
                 </TableRow>
               ))}
@@ -482,6 +479,20 @@ export function KnowledgeCandidateReview({ projectId }: { projectId: string }) {
       </div>
 
       {renderLoadStatus()}
+
+      {detailTarget && !reviewTarget ? (
+        <CandidateDetailDialog
+          key={`detail-${detailTarget.id}`}
+          candidate={detailTarget}
+          actionsDisabled={status !== 'success'}
+          onOpenChange={(open) => {
+            if (!open) setDetailTarget(null);
+          }}
+          onReview={(mode) =>
+            setReviewTarget({ candidate: detailTarget, mode })
+          }
+        />
+      ) : null}
 
       {reviewTarget ? (
         <CandidateReviewDialog

@@ -293,4 +293,96 @@ describe('KnowledgeCandidateReview', () => {
     await waitFor(() => expect(mocks.review).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
   });
+
+  it('opens the detail dialog for candidates that are not CANDIDATE', async () => {
+    mocks.list.mockResolvedValue(
+      queryResult([{ ...entityCandidate, review_status: 'CONFIRMED' }]),
+    );
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'actions.details' }));
+
+    expect(screen.getByText('details.title')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'details.actions.confirm' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('reviews from the detail dialog with the row version of the row snapshot', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+    mocks.review.mockResolvedValue({
+      candidate_type: 'entity',
+      id: 'entity-1',
+      project_id: 'proj-1',
+      review_status: 'CONFIRMED',
+      row_version: 2,
+      decision: 'CONFIRM',
+    });
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'actions.details' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'details.actions.confirm' }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review.confirm_submit' }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.review).toHaveBeenCalledWith(
+        'proj-1',
+        'entity',
+        'entity-1',
+        {
+          decision: 'CONFIRM',
+          expected_row_version: 1,
+        },
+      ),
+    );
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
+
+    // The detail dialog comes back and is kept in sync with the refreshed row.
+    expect(await screen.findByText('details.title')).toBeInTheDocument();
+  });
+
+  it('shows the conflict prompt when reviewing from detail and refreshes', async () => {
+    mocks.list.mockResolvedValue(queryResult([entityCandidate]));
+    mocks.review.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          success: false,
+          error_code: 'NOVEL_REVIEW_CONFLICT',
+          message: 'concurrent review detected; reload and retry',
+        },
+      },
+    });
+
+    render(<KnowledgeCandidateReview projectId="proj-1" />);
+    await screen.findByText('Alpha');
+
+    fireEvent.click(screen.getByRole('button', { name: 'actions.details' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'details.actions.confirm' }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review.confirm_submit' }),
+    );
+
+    expect(
+      await screen.findByText('review.conflict_title'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'review.conflict_refresh' }),
+    );
+
+    expect(mocks.review).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('details.title')).toBeInTheDocument();
+  });
 });

@@ -50,13 +50,10 @@ import { useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import * as z from 'zod';
+import type { NovelCandidate } from './candidate-utils';
+import { candidateDisplayName } from './candidate-utils';
 
 export type CandidateReviewMode = 'confirm' | 'reject' | 'edit';
-
-type NovelCandidate =
-  | NovelEntityCandidate
-  | NovelAliasCandidate
-  | NovelRelationshipCandidate;
 
 type EditFormValues = {
   name: string;
@@ -89,14 +86,6 @@ const ALIAS_TYPES = [
   'FORMER_NAME',
   'MISNOMER',
 ];
-
-function candidateDisplayName(candidate: NovelCandidate): string {
-  if (candidate.candidate_type === 'entity') return candidate.name;
-  if (candidate.candidate_type === 'alias') return candidate.alias_text;
-  return `${candidate.source_entity_name ?? candidate.source_entity_id} → ${
-    candidate.target_entity_name ?? candidate.target_entity_id
-  }`;
-}
 
 function parseJsonObject(value: string): Record<string, unknown> | null {
   try {
