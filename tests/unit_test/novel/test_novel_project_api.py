@@ -1,0 +1,321 @@
+# Copyright 2025 ApeCloud, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""API tests for the read-only novel project endpoints (M2.5.7).
+
+The router is mounted on a minimal FastAPI application (the production
+``aperag.app`` cannot be imported in the unit-test environment because the
+LiteLLM disk cache is unavailable). Authentication is overridden with the
+project's own ``required_user`` dependency, and the project service is bound to
+the shared in-memory ``novel_session``; the router, service, repository and
+models are the real implementations.
+"""
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from aperag.db.models import Role, User
+from aperag.exception_handlers import register_exception_handlers
+from aperag.novel.models import NovelProject, NovelProjectStatus
+from aperag.service.novel_project_service import NovelProjectService
+from aperag.views.auth import required_user
+from aperag.views.novel import get_novel_project_service
+from aperag.views.novel import router as novel_router
+
+USER = "user1"
+OTHER_USER = "user2"
+PROJECTS_PATH = "/api/v1/novel/projects"
+
+
+# --------------------------------------------------------------------------- #
+# App / client fixtures
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def app(novel_session):
+    application = FastAPI()
+    register_exception_handlers(application)
+    application.include_router(novel_router, prefix="/api/v1")
+    application.dependency_overrides[get_novel_project_service] = lambda: NovelProjectService(session=novel_session)
+    yield application
+    application.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def client(app):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        yield http_client
+
+
+def _user(user_id: str) -> User:
+    return User(
+        id=user_id,
+        username=user_id,
+        email=f"{user_id}@example.com",
+        hashed_password="not-a-real-hash",
+        role=Role.RO,
+        is_active=True,
+    )
+
+
+def _login(app: FastAPI, user_id: str = USER) -> None:
+    app.dependency_overrides[required_user] = lambda: _user(user_id)
+
+
+@pytest.fixture
+def project_service(novel_session):
+    return NovelProjectService(session=novel_session)
+
+
+async def _make_project(project_service, user_id=USER, title="Novel", **kwargs):
+    return await project_service.create_project(user_id=user_id, title=title, **kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# Project list
+# --------------------------------------------------------------------------- #
+async def test_list_projects_default_pagination(client, app, project_service):
+    await _make_project(project_service, title="Alpha")
+    await _make_project(project_service, title="Beta")
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 2
+    assert body["page"] == 1
+    assert body["page_size"] == 20
+    assert body["total_pages"] == 1
+    assert body["has_next"] is False
+    assert body["has_prev"] is False
+    assert {item["title"] for item in body["items"]} == {"Alpha", "Beta"}
+
+
+async def test_list_projects_custom_pagination_and_second_page(client, app, project_service):
+    for title in ("A", "B", "C"):
+        await _make_project(project_service, title=title)
+    _login(app)
+
+    first = await client.get(PROJECTS_PATH, params={"page": 1, "page_size": 2})
+    assert first.status_code == 200
+    first_body = first.json()
+    assert len(first_body["items"]) == 2
+    assert first_body["total"] == 3
+    assert first_body["total_pages"] == 2
+    assert first_body["has_next"] is True
+    assert first_body["has_prev"] is False
+
+    second = await client.get(PROJECTS_PATH, params={"page": 2, "page_size": 2})
+    assert second.status_code == 200
+    second_body = second.json()
+    assert len(second_body["items"]) == 1
+    assert second_body["page"] == 2
+    assert second_body["total"] == 3
+    assert second_body["total_pages"] == 2
+    assert second_body["has_next"] is False
+    assert second_body["has_prev"] is True
+
+
+async def test_list_projects_filters_by_status(client, app, project_service):
+    draft = await _make_project(project_service, title="Draft")
+    active = await _make_project(project_service, title="Active")
+    await project_service.update_project(active.id, USER, status=NovelProjectStatus.ACTIVE)
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH, params={"status": "ACTIVE"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == active.id
+    assert body["items"][0]["status"] == "ACTIVE"
+
+    draft_response = await client.get(PROJECTS_PATH, params={"status": "DRAFT"})
+    assert draft_response.json()["total"] == 1
+    assert draft_response.json()["items"][0]["id"] == draft.id
+
+    archived_response = await client.get(PROJECTS_PATH, params={"status": "ARCHIVED"})
+    assert archived_response.json()["total"] == 0
+    assert archived_response.json()["total_pages"] == 1
+
+
+async def test_list_projects_rejects_invalid_status(client, app):
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH, params={"status": "UNKNOWN"})
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error_code"] == "INVALID_PARAMETER"
+    assert "status" in body["message"]
+
+
+@pytest.mark.parametrize("params", [{"page": 0}, {"page_size": 0}, {"page_size": 101}])
+async def test_list_projects_rejects_invalid_pagination(client, app, params):
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH, params=params)
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_PARAMETER"
+
+
+async def test_list_projects_isolates_users(client, app, project_service):
+    own = await _make_project(project_service, title="Own")
+    await _make_project(project_service, user_id=OTHER_USER, title="Other")
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert [item["id"] for item in body["items"]] == [own.id]
+
+
+async def test_list_projects_excludes_soft_deleted(client, app, project_service):
+    keep = await _make_project(project_service, title="Keep")
+    removed = await _make_project(project_service, title="Removed")
+    await project_service.delete_project(removed.id, USER)
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH)
+
+    body = response.json()
+    assert body["total"] == 1
+    assert [item["id"] for item in body["items"]] == [keep.id]
+
+
+async def test_list_projects_empty_structure(client, app):
+    _login(app)
+
+    response = await client.get(PROJECTS_PATH)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [],
+        "total": 0,
+        "page": 1,
+        "page_size": 20,
+        "total_pages": 1,
+        "has_next": False,
+        "has_prev": False,
+    }
+
+
+async def test_list_projects_does_not_leak_internal_fields(client, app, project_service):
+    await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    body = (await client.get(PROJECTS_PATH)).json()
+    item = body["items"][0]
+
+    assert "user_id" not in item
+    assert "gmt_deleted" not in item
+    assert "settings" not in item
+
+
+async def test_list_projects_requires_authentication(client):
+    response = await client.get(PROJECTS_PATH)
+
+    assert response.status_code == 401
+
+
+# --------------------------------------------------------------------------- #
+# Project detail
+# --------------------------------------------------------------------------- #
+async def test_get_project_returns_owner_project(client, app, project_service):
+    project = await _make_project(
+        project_service,
+        title="Alpha",
+        description="A story",
+        genre="fantasy",
+        settings={"tone": "dark"},
+    )
+    _login(app)
+
+    response = await client.get(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == project.id
+    assert body["title"] == "Alpha"
+    assert body["description"] == "A story"
+    assert body["genre"] == "fantasy"
+    assert body["status"] == "DRAFT"
+    assert body["collection_id"] is None
+    assert body["settings"] == {"tone": "dark"}
+    assert body["gmt_created"]
+    assert body["gmt_updated"]
+    assert "user_id" not in body
+    assert "gmt_deleted" not in body
+
+
+async def test_get_project_rejects_non_owner(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app, OTHER_USER)
+
+    response = await client.get(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+
+async def test_get_project_missing_returns_404(client, app):
+    _login(app)
+
+    response = await client.get(f"{PROJECTS_PATH}/npmissing")
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+
+async def test_get_project_soft_deleted_returns_404(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    await project_service.delete_project(project.id, USER)
+    _login(app)
+
+    response = await client.get(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 404
+
+
+async def test_get_project_requires_authentication(client, project_service):
+    project = await _make_project(project_service, title="Alpha")
+
+    response = await client.get(f"{PROJECTS_PATH}/{project.id}")
+
+    assert response.status_code == 401
+
+
+async def test_get_project_normalizes_null_and_legacy_settings(client, app, novel_session):
+    null_settings = NovelProject(user_id=USER, title="Null settings", settings=None)
+    legacy_settings = NovelProject(
+        user_id=USER,
+        title="Legacy settings",
+        settings=["not", "an", "object"],
+    )
+    novel_session.add_all([null_settings, legacy_settings])
+    await novel_session.commit()
+    _login(app)
+
+    null_response = await client.get(f"{PROJECTS_PATH}/{null_settings.id}")
+    legacy_response = await client.get(f"{PROJECTS_PATH}/{legacy_settings.id}")
+
+    assert null_response.status_code == 200
+    assert null_response.json()["settings"] == {}
+    assert legacy_response.status_code == 200
+    assert legacy_response.json()["settings"] == {}

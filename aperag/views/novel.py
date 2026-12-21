@@ -50,6 +50,10 @@ from aperag.service.novel_knowledge_review_service import (
     NovelKnowledgeReviewService,
     novel_knowledge_review_service,
 )
+from aperag.service.novel_project_service import (
+    NovelProjectService,
+    novel_project_service,
+)
 from aperag.views.auth import required_user
 
 logger = logging.getLogger(__name__)
@@ -57,9 +61,112 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+class NovelProjectItem(BaseModel):
+    id: str
+    title: str
+    description: Optional[str] = None
+    genre: Optional[str] = None
+    status: str
+    collection_id: Optional[str] = None
+    gmt_created: datetime
+    gmt_updated: datetime
+
+
+class NovelProjectListResult(BaseModel):
+    items: list[NovelProjectItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class NovelProjectDetail(NovelProjectItem):
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
+
+
+def get_novel_project_service() -> NovelProjectService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return novel_project_service
+
+
+def _project_status_value(project) -> str:
+    status = project.status
+    return status.value if isinstance(status, Enum) else str(status)
+
+
+def _project_item(project) -> NovelProjectItem:
+    return NovelProjectItem(
+        id=project.id,
+        title=project.title,
+        description=project.description,
+        genre=project.genre,
+        status=_project_status_value(project),
+        collection_id=project.collection_id,
+        gmt_created=project.gmt_created,
+        gmt_updated=project.gmt_updated,
+    )
+
+
+def _project_settings(project) -> dict[str, Any]:
+    """Normalize historical NULL / non-object settings to an empty object."""
+    settings = project.settings
+    return dict(settings) if isinstance(settings, dict) else {}
+
+
+@router.get(
+    "/novel/projects",
+    tags=["novel"],
+    summary="List novel projects",
+)
+async def list_novel_projects_view(
+    request: Request,
+    page: int = Query(1),
+    page_size: int = Query(20),
+    status: Optional[str] = Query(None, description="DRAFT / ACTIVE / ARCHIVED"),
+    user: User = Depends(required_user),
+    service: NovelProjectService = Depends(get_novel_project_service),
+) -> NovelProjectListResult:
+    result = await service.list_projects_page(
+        str(user.id),
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    return NovelProjectListResult(
+        items=[_project_item(project) for project in result.items],
+        total=result.total,
+        page=result.page,
+        page_size=result.page_size,
+        total_pages=result.total_pages,
+        has_next=result.has_next,
+        has_prev=result.has_prev,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}",
+    tags=["novel"],
+    summary="Get a novel project",
+)
+async def get_novel_project_view(
+    request: Request,
+    project_id: str,
+    user: User = Depends(required_user),
+    service: NovelProjectService = Depends(get_novel_project_service),
+) -> NovelProjectDetail:
+    project = await service.get_project(project_id, str(user.id))
+    item = _project_item(project)
+    return NovelProjectDetail(
+        **item.model_dump(),
+        settings=_project_settings(project),
+    )
 
 
 @router.get(

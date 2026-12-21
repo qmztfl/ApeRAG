@@ -15,6 +15,7 @@
 """Business service for novel projects."""
 
 import logging
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from sqlalchemy.exc import IntegrityError
@@ -28,9 +29,25 @@ from aperag.exceptions import (
     NovelProjectNotFoundException,
     ValidationException,
 )
-from aperag.novel.models import NovelProject
+from aperag.novel.models import NovelProject, NovelProjectStatus
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_PROJECT_PAGE_SIZE = 20
+MAX_PROJECT_PAGE_SIZE = 100
+
+
+@dataclass(frozen=True)
+class NovelProjectPage:
+    """One page of projects plus the pagination metadata used by the API."""
+
+    items: list[NovelProject]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
 
 
 class NovelProjectService:
@@ -110,6 +127,71 @@ class NovelProjectService:
     ) -> Tuple[list[NovelProject], int]:
         return await self.db_ops.list_novel_projects_by_user(
             user_id=user_id, status=status, page=page, page_size=page_size
+        )
+
+    async def list_projects_page(
+        self,
+        user_id: str,
+        status=None,
+        page: int = 1,
+        page_size: int = DEFAULT_PROJECT_PAGE_SIZE,
+    ) -> NovelProjectPage:
+        """List projects with validated pagination and API-ready metadata.
+
+        This is additive: :meth:`list_projects` keeps its existing
+        ``(items, total)`` contract for current callers.
+        """
+        page, page_size = self._validate_pagination(page, page_size)
+        status = self._coerce_project_status(status)
+
+        items, total = await self.list_projects(
+            user_id=user_id,
+            status=status.value if status is not None else None,
+            page=page,
+            page_size=page_size,
+        )
+
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+        return NovelProjectPage(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+            has_next=page < total_pages,
+            has_prev=page > 1,
+        )
+
+    @staticmethod
+    def _validate_pagination(page: int, page_size: int) -> Tuple[int, int]:
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise ValidationException("page must be a positive integer", {"page": page})
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValidationException("page_size must be a positive integer", {"page_size": page_size})
+        if page_size > MAX_PROJECT_PAGE_SIZE:
+            raise ValidationException(
+                "page_size exceeds the maximum",
+                {"page_size": page_size, "max": MAX_PROJECT_PAGE_SIZE},
+            )
+        return page, page_size
+
+    @staticmethod
+    def _coerce_project_status(status) -> Optional[NovelProjectStatus]:
+        if status is None:
+            return None
+        if isinstance(status, NovelProjectStatus):
+            return status
+        if isinstance(status, str):
+            try:
+                return NovelProjectStatus(status)
+            except ValueError as exc:
+                raise ValidationException(
+                    "status must be one of DRAFT, ACTIVE, ARCHIVED",
+                    {"status": status},
+                ) from exc
+        raise ValidationException(
+            "status must be one of DRAFT, ACTIVE, ARCHIVED",
+            {"status": status},
         )
 
     async def update_project(

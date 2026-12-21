@@ -38,7 +38,7 @@ from aperag.exceptions import (
 )
 from aperag.novel.content_store import NovelContentStore
 from aperag.novel.diff import count_words
-from aperag.novel.models import ImportJobStatus, RevisionSourceType
+from aperag.novel.models import ImportJobStatus, NovelProjectStatus, RevisionSourceType
 from aperag.objectstore.local import AsyncLocal, LocalConfig
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService
 from aperag.service.chapter_revision_service import ChapterRevisionService
@@ -145,6 +145,54 @@ async def test_project_update_and_soft_delete(project_service):
     # Deleting again reports not found.
     with pytest.raises(NovelProjectNotFoundException):
         await project_service.delete_project(project.id, "user1")
+
+
+async def test_project_list_page_metadata_and_validation(project_service):
+    empty = await project_service.list_projects_page("user1")
+    assert empty.items == []
+    assert empty.total == 0
+    assert empty.total_pages == 1
+    assert empty.has_next is False
+    assert empty.has_prev is False
+
+    for title in ("A", "B", "C", "D", "E"):
+        await _make_project(project_service, title=title)
+
+    middle = await project_service.list_projects_page("user1", page=2, page_size=2)
+    assert middle.total == 5
+    assert middle.page == 2
+    assert middle.page_size == 2
+    assert middle.total_pages == 3
+    assert middle.has_prev is True
+    assert middle.has_next is True
+    assert len(middle.items) == 2
+
+    last = await project_service.list_projects_page("user1", page=3, page_size=2)
+    assert len(last.items) == 1
+    assert last.has_next is False
+    assert last.has_prev is True
+
+    beyond = await project_service.list_projects_page("user1", page=4, page_size=2)
+    assert beyond.items == []
+    assert beyond.total_pages == 3
+
+    for kwargs in ({"page": 0}, {"page_size": 0}, {"page_size": 101}, {"status": "BOGUS"}):
+        with pytest.raises(ValidationException):
+            await project_service.list_projects_page("user1", **kwargs)
+
+
+async def test_project_list_page_status_filter(project_service):
+    draft = await _make_project(project_service, title="Draft")
+    active = await _make_project(project_service, title="Active")
+    await project_service.update_project(active.id, "user1", status=NovelProjectStatus.ACTIVE)
+
+    page = await project_service.list_projects_page("user1", status=NovelProjectStatus.ACTIVE)
+    assert page.total == 1
+    assert page.items[0].id == active.id
+
+    draft_page = await project_service.list_projects_page("user1", status="DRAFT")
+    assert draft_page.total == 1
+    assert draft_page.items[0].id == draft.id
 
 
 async def test_project_list_and_collection_uniqueness(project_service, novel_session):
