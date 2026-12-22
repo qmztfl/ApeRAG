@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -8,6 +14,7 @@ import type {
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
+  getContent: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -16,6 +23,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
   return {
     ...actual,
     listNovelChapterRevisions: mocks.list,
+    getNovelChapterRevisionContent: mocks.getContent,
   };
 });
 
@@ -81,6 +89,7 @@ function listResult(
 describe('NovelChapterRevisions', () => {
   beforeEach(() => {
     mocks.list.mockReset();
+    mocks.getContent.mockReset();
   });
 
   it('shows a loading state while the history is fetched', () => {
@@ -318,5 +327,362 @@ describe('NovelChapterRevisions', () => {
     expect(
       await screen.findByText('chapter_revisions.error.unauthorized'),
     ).toBeInTheDocument();
+  });
+
+  it('opens the historical body of the selected revision', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-1',
+      revision_number: 1,
+      content: '# Old scene\n\nOld body',
+      content_format: 'markdown',
+      word_count: 4,
+      content_hash: 'hash',
+      gmt_created: '2026-12-20T10:00:00Z',
+    });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[1],
+    );
+
+    expect(
+      await screen.findByRole('heading', { name: 'Old scene' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Old body')).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.viewer.title:1'),
+    ).toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-1',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('shows a viewer loading state', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockReturnValue(new Promise(() => {}));
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'chapter_revisions.viewer.loading',
+    );
+  });
+
+  it('shows a viewer error for the selected revision and retries only it', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'boom' } },
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-2',
+        revision_number: 2,
+        content: 'Recovered body',
+        content_format: 'markdown',
+        word_count: 2,
+        content_hash: 'hash',
+        gmt_created: '2026-12-22T10:00:00Z',
+      });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.viewer.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('boom')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.viewer.error.retry',
+      }),
+    );
+
+    expect(await screen.findByText('Recovered body')).toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenCalledTimes(2);
+    expect(mocks.getContent).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-2',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('shows an empty state for a blank historical body', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-2',
+      revision_number: 2,
+      content: '   ',
+      content_format: 'markdown',
+      word_count: 0,
+      content_hash: 'hash',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.viewer.empty'),
+    ).toBeInTheDocument();
+  });
+
+  it('reports a missing revision body without pretending it is empty', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockRejectedValue({
+      response: {
+        status: 404,
+        data: { error_code: 'NOVEL_REVISION_NOT_FOUND' },
+      },
+    });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.viewer.error.not_found'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.viewer.empty'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('closes the viewer with the toggle', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-2',
+      revision_number: 2,
+      content: 'Body',
+      content_format: 'markdown',
+      word_count: 1,
+      content_hash: 'hash',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+    await screen.findByText('Body');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_revisions.hide' }),
+    );
+
+    expect(screen.queryByText('Body')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.viewer.title:2'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('switches to the body of the newly selected revision', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-2',
+        revision_number: 2,
+        content: 'Newest body',
+        content_format: 'markdown',
+        word_count: 2,
+        content_hash: 'hash',
+        gmt_created: '2026-12-22T10:00:00Z',
+      })
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-1',
+        revision_number: 1,
+        content: 'Older body',
+        content_format: 'markdown',
+        word_count: 2,
+        content_hash: 'hash',
+        gmt_created: '2026-12-20T10:00:00Z',
+      });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+    expect(await screen.findByText('Newest body')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+
+    expect(await screen.findByText('Older body')).toBeInTheDocument();
+    expect(screen.queryByText('Newest body')).not.toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-1',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('ignores a late response from a previously selected revision', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    let resolveFirst: (value: unknown) => void = () => {};
+    const firstRequest = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+    mocks.getContent.mockReturnValueOnce(firstRequest).mockResolvedValueOnce({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-1',
+      revision_number: 1,
+      content: 'Older body',
+      content_format: 'markdown',
+      word_count: 2,
+      content_hash: 'hash',
+      gmt_created: '2026-12-20T10:00:00Z',
+    });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+    expect(await screen.findByText('Older body')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirst({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-2',
+        revision_number: 2,
+        content: 'Stale newest body',
+        content_format: 'markdown',
+        word_count: 2,
+        content_hash: 'hash',
+        gmt_created: '2026-12-22T10:00:00Z',
+      });
+    });
+
+    expect(screen.queryByText('Stale newest body')).not.toBeInTheDocument();
+    expect(screen.getByText('Older body')).toBeInTheDocument();
+  });
+
+  it('clears the viewer when the chapter changes', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-2',
+      revision_number: 2,
+      content: 'Chapter one body',
+      content_format: 'markdown',
+      word_count: 3,
+      content_hash: 'hash',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'chapter_revisions.view' })[0],
+    );
+    expect(await screen.findByText('Chapter one body')).toBeInTheDocument();
+
+    mocks.list.mockResolvedValue(
+      listResult({ items: [], total: 0, total_pages: 1 }),
+    );
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-2"
+        currentRevisionId={null}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText('Chapter one body')).not.toBeInTheDocument(),
+    );
+    expect(
+      await screen.findByText('chapter_revisions.empty'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.viewer.title:2'),
+    ).not.toBeInTheDocument();
   });
 });

@@ -150,6 +150,17 @@ export interface NovelRevisionQuery {
   page_size?: number;
 }
 
+export interface NovelRevisionContent {
+  chapter_id: string;
+  revision_id: string;
+  revision_number: number;
+  content: string;
+  content_format: string | null;
+  word_count: number;
+  content_hash: string;
+  gmt_created: string;
+}
+
 export const NOVEL_REVISIONS_PAGE_SIZE = 20;
 
 const REQUEST_TIMEOUT_MS = 15000;
@@ -335,6 +346,23 @@ export async function listNovelChapterRevisions(
     `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions`,
     {
       params: query,
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
+}
+
+export async function getNovelChapterRevisionContent(
+  projectId: string,
+  chapterId: string,
+  revisionId: string,
+  signal?: AbortSignal,
+): Promise<NovelRevisionContent> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.get<NovelRevisionContent>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions/${encodeURIComponent(revisionId)}/content`,
+    {
       timeout: REQUEST_TIMEOUT_MS,
       signal,
     },

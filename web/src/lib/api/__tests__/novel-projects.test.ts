@@ -13,6 +13,7 @@ import {
   deleteNovelProject,
   getNovelChapter,
   getNovelChapterContent,
+  getNovelChapterRevisionContent,
   getNovelProject,
   listNovelChapterRevisions,
   listNovelChapters,
@@ -503,5 +504,50 @@ describe('listNovelChapterRevisions', () => {
     get.mockRejectedValue(error);
 
     await expect(listNovelChapterRevisions('np-1', 'nc-1')).rejects.toBe(error);
+  });
+});
+
+describe('getNovelChapterRevisionContent', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests the content of one revision with encoded ids', async () => {
+    const signal = new AbortController().signal;
+    get.mockResolvedValue({
+      data: {
+        chapter_id: 'nc-1',
+        revision_id: 'cr/1',
+        revision_number: 1,
+        content: 'Old body',
+        content_format: 'markdown',
+        word_count: 2,
+        content_hash: 'hash',
+        gmt_created: '2026-12-20T10:00:00Z',
+      },
+    });
+
+    const result = await getNovelChapterRevisionContent(
+      'np-1',
+      'nc-1',
+      'cr/1',
+      signal,
+    );
+
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/revisions/cr%2F1/content',
+      { timeout: 15000, signal },
+    );
+    expect(result.content).toBe('Old body');
+    expect(result.revision_number).toBe(1);
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    get.mockRejectedValue(error);
+
+    await expect(
+      getNovelChapterRevisionContent('np-1', 'nc-1', 'cr-1'),
+    ).rejects.toBe(error);
   });
 });

@@ -1,5 +1,6 @@
 'use client';
 
+import { Markdown } from '@/components/markdown';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -8,13 +9,23 @@ import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type { NovelRevisionListResult } from '@/lib/api/novel-projects';
 import {
   NOVEL_REVISIONS_PAGE_SIZE,
+  getNovelChapterRevisionContent,
   listNovelChapterRevisions,
 } from '@/lib/api/novel-projects';
-import { CircleAlert, History, LoaderCircle, RotateCw } from 'lucide-react';
+import {
+  CircleAlert,
+  Eye,
+  EyeOff,
+  History,
+  LoaderCircle,
+  RotateCw,
+} from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import { useEffect, useState } from 'react';
 
 type LoadStatus = 'loading' | 'success' | 'error';
+
+type ViewerStatus = LoadStatus | 'not_found';
 
 const SOURCE_TYPES = ['MANUAL', 'IMPORT', 'AI_GENERATE', 'RESTORE'] as const;
 
@@ -44,8 +55,16 @@ export function NovelChapterRevisions({
   const [result, setResult] = useState<NovelRevisionListResult | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [viewingRevisionId, setViewingRevisionId] = useState<string | null>(
+    null,
+  );
+  const [viewContent, setViewContent] = useState<string | null>(null);
+  const [viewStatus, setViewStatus] = useState<ViewerStatus>('loading');
+  const [viewError, setViewError] = useState('');
+  const [viewReloadKey, setViewReloadKey] = useState(0);
 
   const errorFallback = t('chapter_revisions.error.description');
+  const viewErrorFallback = t('chapter_revisions.viewer.error.description');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,6 +104,69 @@ export function NovelChapterRevisions({
       controller.abort();
     };
   }, [projectId, chapterId, page, reloadKey, errorFallback, t]);
+
+  // A different chapter must not keep showing a body from the previous one.
+  useEffect(() => {
+    setViewingRevisionId(null);
+    setViewContent(null);
+    setViewError('');
+  }, [projectId, chapterId]);
+
+  useEffect(() => {
+    if (!viewingRevisionId) {
+      setViewContent(null);
+      setViewError('');
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+
+    // Clear the previous body so switching revisions can never briefly show
+    // the wrong version.
+    setViewContent(null);
+    setViewError('');
+    setViewStatus('loading');
+    getNovelChapterRevisionContent(
+      projectId,
+      chapterId,
+      viewingRevisionId,
+      controller.signal,
+    )
+      .then((data) => {
+        if (!active) return;
+        setViewContent(data.content);
+        setViewStatus('success');
+      })
+      .catch((error) => {
+        if (!active || controller.signal.aborted) return;
+        const info = getNovelApiErrorInfo(error, viewErrorFallback);
+        if (info.status === 404) {
+          setViewStatus('not_found');
+          return;
+        }
+        setViewError(
+          info.status === 401
+            ? t('chapter_revisions.viewer.error.unauthorized')
+            : info.message,
+        );
+        setViewStatus('error');
+      });
+
+    return () => {
+      // Aborts the in-flight request and ignores a late response, so a stale
+      // revision can never overwrite the latest selection.
+      active = false;
+      controller.abort();
+    };
+  }, [
+    projectId,
+    chapterId,
+    viewingRevisionId,
+    viewReloadKey,
+    viewErrorFallback,
+    t,
+  ]);
 
   const renderContent = () => {
     if (loadStatus === 'loading') {
@@ -157,6 +239,22 @@ export function NovelChapterRevisions({
                         {t('chapter_revisions.current')}
                       </Badge>
                     ) : null}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-expanded={viewingRevisionId === revision.id}
+                      onClick={() =>
+                        setViewingRevisionId((current) =>
+                          current === revision.id ? null : revision.id,
+                        )
+                      }
+                    >
+                      {viewingRevisionId === revision.id ? <EyeOff /> : <Eye />}
+                      {viewingRevisionId === revision.id
+                        ? t('chapter_revisions.hide')
+                        : t('chapter_revisions.view')}
+                    </Button>
                   </div>
                   <p className="text-muted-foreground line-clamp-2 text-sm break-words">
                     {revision.change_summary ||
@@ -190,6 +288,76 @@ export function NovelChapterRevisions({
                     </dd>
                   </div>
                 </dl>
+
+                {viewingRevisionId === revision.id ? (
+                  <div className="flex flex-col gap-2 border-t pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-medium">
+                        {t('chapter_revisions.viewer.title', {
+                          number: String(revision.revision_number),
+                        })}
+                      </span>
+                      <span className="text-muted-foreground text-xs">
+                        {t('chapter_revisions.fields.created_at')}:{' '}
+                        {format.dateTime(
+                          new Date(revision.gmt_created),
+                          'medium',
+                        )}
+                      </span>
+                    </div>
+
+                    {viewStatus === 'loading' ? (
+                      <div
+                        role="status"
+                        className="text-muted-foreground flex items-center gap-2 py-4 text-sm"
+                      >
+                        <LoaderCircle className="size-4 animate-spin" />
+                        <span>{t('chapter_revisions.viewer.loading')}</span>
+                      </div>
+                    ) : null}
+
+                    {viewStatus === 'not_found' ? (
+                      <p className="text-muted-foreground py-4 text-sm">
+                        {t('chapter_revisions.viewer.error.not_found')}
+                      </p>
+                    ) : null}
+
+                    {viewStatus === 'error' ? (
+                      <Alert variant="destructive">
+                        <CircleAlert />
+                        <AlertTitle>
+                          {t('chapter_revisions.viewer.error.title')}
+                        </AlertTitle>
+                        <AlertDescription className="gap-2">
+                          <p className="break-words">
+                            {viewError || viewErrorFallback}
+                          </p>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setViewReloadKey((key) => key + 1)}
+                          >
+                            <RotateCw />
+                            {t('chapter_revisions.viewer.error.retry')}
+                          </Button>
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    {viewStatus === 'success' ? (
+                      viewContent && viewContent.trim() ? (
+                        <div className="text-sm">
+                          <Markdown>{viewContent}</Markdown>
+                        </div>
+                      ) : (
+                        <p className="text-muted-foreground py-4 text-sm">
+                          {t('chapter_revisions.viewer.empty')}
+                        </p>
+                      )
+                    ) : null}
+                  </div>
+                ) : null}
               </li>
             );
           })}

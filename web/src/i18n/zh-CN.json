@@ -995,6 +995,20 @@
       "revision": "版本 {number}",
       "current": "当前版本",
       "no_summary": "无修改摘要",
+      "view": "查看正文",
+      "hide": "收起正文",
+      "viewer": {
+        "title": "版本 {number} 正文",
+        "loading": "正在加载历史正文…",
+        "empty": "该版本正文为空。",
+        "error": {
+          "title": "加载历史正文失败",
+          "description": "请稍后重试。",
+          "retry": "重试",
+          "unauthorized": "登录状态已失效，请重新登录。",
+          "not_found": "该修订版本或其正文已不可访问。"
+        }
+      },
       "fields": {
         "source": "来源",
         "word_count": "字数",

@@ -991,6 +991,20 @@
       "revision": "Revision {number}",
       "current": "Current revision",
       "no_summary": "No change summary",
+      "view": "View content",
+      "hide": "Hide content",
+      "viewer": {
+        "title": "Revision {number} content",
+        "loading": "Loading the historical content…",
+        "empty": "This revision has no content.",
+        "error": {
+          "title": "Failed to load the historical content",
+          "description": "Please try again in a moment.",
+          "retry": "Retry",
+          "unauthorized": "Your session has expired. Please sign in again.",
+          "not_found": "This revision or its content is no longer accessible."
+        }
+      },
       "fields": {
         "source": "Source",
         "word_count": "Words",
