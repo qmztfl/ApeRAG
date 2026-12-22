@@ -409,7 +409,7 @@ class NovelVolumeNumberConflictException(BusinessException):
 class NovelConcurrentModificationException(BusinessException):
     """The chapter body was modified concurrently; the write is rejected."""
 
-    def __init__(self, chapter_id: str, base_revision_id: str = None):
+    def __init__(self, chapter_id: str, base_revision_id: Optional[str] = None):
         super().__init__(
             ErrorCode.NOVEL_CONCURRENT_MODIFICATION,
             f"Chapter {chapter_id} was modified by another writer; reload and retry",

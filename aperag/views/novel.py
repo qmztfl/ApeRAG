@@ -164,6 +164,32 @@ class NovelChapterContent(BaseModel):
     content: Optional[str] = None
 
 
+class NovelChapterContentSave(BaseModel):
+    """Body save request.
+
+    ``base_revision_id`` is mandatory (``null`` means "I started from no
+    revision") so the optimistic concurrency check can never be skipped.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    base_revision_id: Optional[str]
+    change_summary: Optional[str] = None
+
+
+class NovelChapterRevisionResult(BaseModel):
+    chapter_id: str
+    revision_id: str
+    revision_number: int
+    current_revision_id: Optional[str] = None
+    word_count: int
+    content_hash: str
+    created_by: Optional[str] = None
+    gmt_created: datetime
+    document_sync_status: Optional[str] = None
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -439,6 +465,48 @@ async def get_novel_chapter_content_view(
         chapter_id=chapter.id,
         current_revision_id=chapter.current_revision_id,
         content=content,
+    )
+
+
+@router.post(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/content",
+    tags=["novel"],
+    summary="Save the body of a novel chapter as a new revision",
+)
+async def save_novel_chapter_content_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    payload: NovelChapterContentSave,
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    revision_service: ChapterRevisionService = Depends(get_chapter_revision_service),
+) -> NovelChapterRevisionResult:
+    # Validate the project scope / ownership first, then let save_revision
+    # re-check ownership and enforce the concurrency baseline inside its
+    # atomic write (the baseline is never checked only here).
+    await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    revision = await revision_service.save_revision(
+        chapter_id=chapter_id,
+        user_id=str(user.id),
+        content=payload.content,
+        base_revision_id=payload.base_revision_id,
+        change_summary=payload.change_summary,
+        created_by=str(user.id),
+    )
+
+    chapter = await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+    return NovelChapterRevisionResult(
+        chapter_id=chapter.id,
+        revision_id=revision.id,
+        revision_number=revision.revision_number,
+        current_revision_id=revision.id,
+        word_count=revision.word_count,
+        content_hash=revision.content_hash,
+        created_by=revision.created_by,
+        gmt_created=revision.gmt_created,
+        document_sync_status=_enum_value(chapter.document_sync_status),
     )
 
 

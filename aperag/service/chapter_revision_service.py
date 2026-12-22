@@ -24,7 +24,7 @@ This is where the write concurrency rules live:
 - rolling back to an old revision always creates a *new* revision.
 """
 
-from typing import Optional
+from typing import Optional, Union
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +46,16 @@ from aperag.novel.repositories import (
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService, chapter_document_sync_service
 
 DEFAULT_CONTENT_FORMAT = "markdown"
+
+
+class _UnspecifiedBaseline:
+    """Sentinel meaning "the caller passed no concurrency baseline"."""
+
+    def __repr__(self) -> str:
+        return "UNSPECIFIED_BASELINE"
+
+
+UNSPECIFIED_BASELINE = _UnspecifiedBaseline()
 
 
 class ChapterRevisionService:
@@ -94,16 +104,23 @@ class ChapterRevisionService:
         content_format: str = DEFAULT_CONTENT_FORMAT,
         change_summary: Optional[str] = None,
         source_type: RevisionSourceType = RevisionSourceType.MANUAL,
-        base_revision_id: Optional[str] = None,
+        base_revision_id: Union[str, None, _UnspecifiedBaseline] = UNSPECIFIED_BASELINE,
         import_job_id: Optional[str] = None,
         created_by: Optional[str] = None,
     ) -> ChapterRevision:
         """Persist a new body revision for a chapter.
 
-        ``base_revision_id`` is the revision the caller edited from. When
-        provided it must match the chapter's current revision (otherwise the
-        write is rejected). When omitted, the chapter's current revision at read
-        time is used, so a concurrent writer still causes a conflict.
+        ``base_revision_id`` is the revision the caller edited from:
+
+        - omitted (sentinel): legacy behaviour, the chapter's current revision at
+          read time is used as the expected value, so a concurrent writer still
+          triggers a conflict;
+        - ``None``: the caller explicitly expects the chapter to have *no* current
+          revision; any existing revision is a conflict;
+        - a revision id: the chapter's current revision must match it.
+
+        The expectation is enforced again inside the repository's atomic write,
+        not only by the read below.
         """
         if content is None:
             content = ""
@@ -112,9 +129,13 @@ class ChapterRevisionService:
         project_id = chapter.project_id
         current_id = chapter.current_revision_id
 
-        if base_revision_id is not None and base_revision_id != current_id:
-            raise NovelConcurrentModificationException(chapter_id, base_revision_id)
-        expected_revision_id = base_revision_id if base_revision_id is not None else current_id
+        expected_revision_id: Optional[str]
+        if isinstance(base_revision_id, _UnspecifiedBaseline):
+            expected_revision_id = current_id
+        else:
+            expected_revision_id = base_revision_id
+            if expected_revision_id != current_id:
+                raise NovelConcurrentModificationException(chapter_id, expected_revision_id)
 
         new_hash = sha256_hex(content)
         if current_id is not None:
