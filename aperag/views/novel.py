@@ -213,6 +213,19 @@ class NovelRevisionListResult(BaseModel):
     has_prev: bool
 
 
+class NovelRevisionContent(BaseModel):
+    """Body of one historical revision; storage internals are never exposed."""
+
+    chapter_id: str
+    revision_id: str
+    revision_number: int
+    content: str
+    content_format: Optional[str] = None
+    word_count: int
+    content_hash: str
+    gmt_created: datetime
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -581,6 +594,42 @@ async def list_novel_chapter_revisions_view(
         total_pages=result.total_pages,
         has_next=result.has_next,
         has_prev=result.has_prev,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/revisions/{revision_id}/content",
+    tags=["novel"],
+    summary="Read the body of one historical chapter revision",
+)
+async def get_novel_revision_content_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    revision_service: ChapterRevisionService = Depends(get_chapter_revision_service),
+) -> NovelRevisionContent:
+    # Project scope and chapter ownership first, so a foreign / missing
+    # project or chapter keeps the usual 404 semantics.
+    await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    revision = await revision_service.get_revision(revision_id, str(user.id))
+    if revision.chapter_id != chapter_id:
+        # A revision from another chapter must look exactly like a missing one.
+        raise NovelRevisionNotFoundException(revision_id)
+
+    content = await revision_service.get_revision_content(revision_id, str(user.id))
+    return NovelRevisionContent(
+        chapter_id=chapter_id,
+        revision_id=revision.id,
+        revision_number=revision.revision_number,
+        content=content,
+        content_format=revision.content_format,
+        word_count=revision.word_count,
+        content_hash=revision.content_hash,
+        gmt_created=revision.gmt_created,
     )
 
 
