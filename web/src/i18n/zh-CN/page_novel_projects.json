@@ -188,7 +188,19 @@
       "sort_order": "排序序号",
       "current_revision_id": "当前修订 ID"
     },
-    "revision_none": "暂无修订"
+    "revision_none": "暂无修订",
+    "content": {
+      "title": "章节正文",
+      "loading": "正在加载正文…",
+      "empty": "本章节尚无正文内容。",
+      "error": {
+        "title": "正文加载失败",
+        "description": "请稍后重试。",
+        "retry": "重试",
+        "unauthorized": "登录状态已失效，请重新登录。",
+        "not_found": "章节或其正文已不可访问。"
+      }
+    }
   },
   "detail": {
     "metadata": {

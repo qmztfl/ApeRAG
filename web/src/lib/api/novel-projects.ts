@@ -98,6 +98,12 @@ export interface NovelChapterCreatePayload {
   sort_order?: number;
 }
 
+export interface NovelChapterContent {
+  chapter_id: string;
+  current_revision_id: string | null;
+  content: string | null;
+}
+
 const REQUEST_TIMEOUT_MS = 15000;
 
 export const NOVEL_PROJECTS_PAGE_SIZE = 20;
@@ -228,6 +234,22 @@ export async function getNovelChapter(
   const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
   const response = await axios.get<NovelChapterItem>(
     `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}`,
+    {
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
+}
+
+export async function getNovelChapterContent(
+  projectId: string,
+  chapterId: string,
+  signal?: AbortSignal,
+): Promise<NovelChapterContent> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.get<NovelChapterContent>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/content`,
     {
       timeout: REQUEST_TIMEOUT_MS,
       signal,

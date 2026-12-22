@@ -1,5 +1,6 @@
 'use client';
 
+import { Markdown } from '@/components/markdown';
 import { PageTitle } from '@/components/page-container';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -7,7 +8,10 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type { NovelChapterItem } from '@/lib/api/novel-projects';
-import { getNovelChapter } from '@/lib/api/novel-projects';
+import {
+  getNovelChapter,
+  getNovelChapterContent,
+} from '@/lib/api/novel-projects';
 import { ArrowLeft, CircleAlert, LoaderCircle, RotateCw } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
@@ -42,8 +46,13 @@ export function NovelChapterDetail({
   const [chapter, setChapter] = useState<NovelChapterItem | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [contentStatus, setContentStatus] = useState<LoadStatus>('loading');
+  const [content, setContent] = useState<string | null>(null);
+  const [contentError, setContentError] = useState('');
+  const [contentReloadKey, setContentReloadKey] = useState(0);
 
   const errorFallback = t('chapter_detail.error.description');
+  const contentErrorFallback = t('chapter_detail.content.error.description');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -76,6 +85,40 @@ export function NovelChapterDetail({
       controller.abort();
     };
   }, [projectId, chapterId, reloadKey, errorFallback, t]);
+
+  // The body is loaded independently so a content failure never hides the
+  // metadata that already loaded successfully.
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    setContentStatus('loading');
+    getNovelChapterContent(projectId, chapterId, controller.signal)
+      .then((data) => {
+        if (!active) return;
+        setContent(data.content);
+        setContentStatus('success');
+      })
+      .catch((error) => {
+        if (!active || controller.signal.aborted) return;
+        const info = getNovelApiErrorInfo(error, contentErrorFallback);
+        if (info.status === 404) {
+          setContentStatus('not_found');
+          return;
+        }
+        setContentError(
+          info.status === 401
+            ? t('chapter_detail.content.error.unauthorized')
+            : info.message,
+        );
+        setContentStatus('error');
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [projectId, chapterId, contentReloadKey, contentErrorFallback, t]);
 
   const backLink = (
     <Button asChild variant="ghost" size="sm" className="w-fit">
@@ -229,6 +272,64 @@ export function NovelChapterDetail({
               </dd>
             </div>
           </dl>
+        </CardContent>
+      </Card>
+
+      <Card className="gap-3 rounded-md">
+        <CardHeader className="px-4">
+          <CardTitle className="text-sm">
+            {t('chapter_detail.content.title')}
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="px-4">
+          {contentStatus === 'loading' ? (
+            <div
+              role="status"
+              className="text-muted-foreground flex items-center gap-2 py-6 text-sm"
+            >
+              <LoaderCircle className="size-4 animate-spin" />
+              <span>{t('chapter_detail.content.loading')}</span>
+            </div>
+          ) : null}
+
+          {contentStatus === 'not_found' ? (
+            <p className="text-muted-foreground py-6 text-sm">
+              {t('chapter_detail.content.error.not_found')}
+            </p>
+          ) : null}
+
+          {contentStatus === 'error' ? (
+            <Alert variant="destructive">
+              <CircleAlert />
+              <AlertTitle>{t('chapter_detail.content.error.title')}</AlertTitle>
+              <AlertDescription className="gap-2">
+                <p className="break-words">
+                  {contentError || contentErrorFallback}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setContentReloadKey((key) => key + 1)}
+                >
+                  <RotateCw />
+                  {t('chapter_detail.content.error.retry')}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {contentStatus === 'success' ? (
+            content && content.trim() ? (
+              <div className="text-sm">
+                <Markdown>{content}</Markdown>
+              </div>
+            ) : (
+              <p className="text-muted-foreground py-6 text-sm">
+                {t('chapter_detail.content.empty')}
+              </p>
+            )
+          ) : null}
         </CardContent>
       </Card>
     </div>

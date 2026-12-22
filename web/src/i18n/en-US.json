@@ -952,7 +952,19 @@
         "sort_order": "Sort order",
         "current_revision_id": "Current revision ID"
       },
-      "revision_none": "No revision yet"
+      "revision_none": "No revision yet",
+      "content": {
+        "title": "Chapter content",
+        "loading": "Loading content…",
+        "empty": "This chapter has no content yet.",
+        "error": {
+          "title": "Failed to load the content",
+          "description": "Please try again in a moment.",
+          "retry": "Retry",
+          "unauthorized": "Your session has expired. Please sign in again.",
+          "not_found": "The chapter or its content is no longer accessible."
+        }
+      }
     },
     "detail": {
       "metadata": {

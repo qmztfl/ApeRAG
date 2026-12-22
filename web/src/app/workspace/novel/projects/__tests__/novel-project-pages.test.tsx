@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   listChapters: vi.fn(),
   getChapter: vi.fn(),
+  getChapterContent: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -18,6 +19,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     getNovelProject: mocks.get,
     listNovelChapters: mocks.listChapters,
     getNovelChapter: mocks.getChapter,
+    getNovelChapterContent: mocks.getChapterContent,
   };
 });
 
@@ -105,6 +107,12 @@ describe('novel project pages', () => {
       sort_order: 1,
       gmt_created: '2026-12-20T10:00:00Z',
       gmt_updated: '2026-12-21T10:00:00Z',
+    });
+    mocks.getChapterContent.mockReset();
+    mocks.getChapterContent.mockResolvedValue({
+      chapter_id: 'nc-route',
+      current_revision_id: null,
+      content: null,
     });
   });
 

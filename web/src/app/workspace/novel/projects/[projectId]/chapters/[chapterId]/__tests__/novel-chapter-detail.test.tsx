@@ -5,6 +5,7 @@ import type { NovelChapterItem } from '@/lib/api/novel-projects';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
+  getContent: vi.fn(),
   format: {
     dateTime: (value: Date | string) => new Date(value).toISOString(),
   },
@@ -16,6 +17,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
   return {
     ...actual,
     getNovelChapter: mocks.get,
+    getNovelChapterContent: mocks.getContent,
   };
 });
 
@@ -48,6 +50,12 @@ const chapter: NovelChapterItem = {
 describe('NovelChapterDetail', () => {
   beforeEach(() => {
     mocks.get.mockReset();
+    mocks.getContent.mockReset();
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: null,
+      content: null,
+    });
   });
 
   it('shows a loading state while the chapter is fetched', () => {
@@ -183,5 +191,163 @@ describe('NovelChapterDetail', () => {
         expect.any(AbortSignal),
       ),
     );
+  });
+
+  it('loads the body separately and renders markdown', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: '# Scene\n\nA **bold** opening.\n\n- one\n- two',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Scene' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('bold')).toBeInTheDocument();
+    expect(screen.getByText('one')).toBeInTheDocument();
+    expect(screen.getByText('two')).toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('shows an empty body message when content is null', async () => {
+    mocks.get.mockResolvedValue(chapter);
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.empty'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.error.title'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('treats a blank body as empty instead of an error', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: '   \n  ',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.empty'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+  });
+
+  it('shows a body loading state without hiding the metadata', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockReturnValue(new Promise(() => {}));
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(await screen.findByText('Opening')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'chapter_detail.content.loading',
+    );
+  });
+
+  it('keeps the metadata when the body request returns 404', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockRejectedValue({
+      response: {
+        status: 404,
+        data: { error_code: 'NOVEL_CHAPTER_NOT_FOUND' },
+      },
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.error.not_found'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+  });
+
+  it('reports a 400 body error and retries', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: {
+          status: 400,
+          data: { message: 'revision content is not available' },
+        },
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Recovered body',
+      });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.error.title'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('revision content is not available'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+
+    expect(await screen.findByText('Recovered body')).toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries after a network error and keeps the metadata', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent
+      .mockRejectedValueOnce(new Error('Network Error'))
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: null,
+        content: null,
+      });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_detail.content.empty'),
+    ).toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a session expired message for the body on 401', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockRejectedValue({
+      response: { status: 401, data: { detail: 'Unauthorized' } },
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.error.unauthorized'),
+    ).toBeInTheDocument();
   });
 });
