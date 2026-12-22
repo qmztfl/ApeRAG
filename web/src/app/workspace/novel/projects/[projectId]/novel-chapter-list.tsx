@@ -15,6 +15,7 @@ import {
 } from '@/lib/api/novel-projects';
 import { CircleAlert, Inbox, LoaderCircle, Plus, RotateCw } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 
 type LoadStatus = 'loading' | 'success' | 'error';
@@ -179,9 +180,12 @@ export function NovelChapterList({
                           {t('chapters.fields.chapter_number')}{' '}
                           {chapter.chapter_number}
                         </Badge>
-                        <span className="text-sm font-medium break-words">
+                        <Link
+                          href={`/workspace/novel/projects/${projectId}/chapters/${chapter.id}`}
+                          className="text-sm font-medium break-words hover:underline"
+                        >
                           {chapter.title}
-                        </span>
+                        </Link>
                       </div>
                       <p className="text-muted-foreground mt-1 line-clamp-2 text-sm break-words">
                         {chapter.summary || t('chapters.no_summary')}

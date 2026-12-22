@@ -932,6 +932,32 @@
         "next": "下一页"
       }
     },
+    "chapter_detail": {
+      "metadata": {
+        "title": "章节详情",
+        "description": "查看章节的元数据信息。"
+      },
+      "title": "章节详情",
+      "info_title": "章节信息",
+      "back": "返回项目详情",
+      "loading": "正在加载章节…",
+      "not_found": {
+        "title": "章节不存在",
+        "description": "章节可能已被删除，或你没有访问权限。"
+      },
+      "error": {
+        "title": "加载章节失败",
+        "description": "请稍后重试。",
+        "retry": "重试",
+        "unauthorized": "登录状态已失效，请重新登录。"
+      },
+      "fields": {
+        "project": "所属项目",
+        "sort_order": "排序序号",
+        "current_revision_id": "当前修订 ID"
+      },
+      "revision_none": "暂无修订"
+    },
     "detail": {
       "metadata": {
         "title": "小说项目详情",

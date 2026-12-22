@@ -116,6 +116,10 @@ export function novelChaptersPath(projectId: string): string {
   return `${novelProjectPath(projectId)}/chapters`;
 }
 
+export function novelChapterPath(projectId: string, chapterId: string): string {
+  return `${novelChaptersPath(projectId)}/${encodeURIComponent(chapterId)}`;
+}
+
 export async function listNovelProjects(
   query: NovelProjectQuery = {},
   signal?: AbortSignal,
@@ -211,6 +215,22 @@ export async function createNovelChapter(
     payload,
     {
       timeout: REQUEST_TIMEOUT_MS,
+    },
+  );
+  return response.data;
+}
+
+export async function getNovelChapter(
+  projectId: string,
+  chapterId: string,
+  signal?: AbortSignal,
+): Promise<NovelChapterItem> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.get<NovelChapterItem>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}`,
+    {
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
     },
   );
   return response.data;

@@ -88,6 +88,10 @@ describe('NovelChapterList', () => {
       { page: 1, page_size: 20 },
       expect.any(AbortSignal),
     );
+    expect(screen.getByRole('link', { name: 'Opening' })).toHaveAttribute(
+      'href',
+      '/workspace/novel/projects/project-1/chapters/chapter-1',
+    );
     expect(screen.getByText('chapters.title')).toBeInTheDocument();
     expect(screen.getByText('It begins.')).toBeInTheDocument();
     expect(

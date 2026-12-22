@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   get: vi.fn(),
   listChapters: vi.fn(),
+  getChapter: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -16,6 +17,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     listNovelProjects: mocks.list,
     getNovelProject: mocks.get,
     listNovelChapters: mocks.listChapters,
+    getNovelChapter: mocks.getChapter,
   };
 });
 
@@ -53,6 +55,9 @@ vi.mock('@/components/page-container', () => ({
   ),
 }));
 
+import NovelChapterDetailPage, {
+  generateMetadata as generateChapterMetadata,
+} from '../[projectId]/chapters/[chapterId]/page';
 import NovelProjectDetailPage, {
   generateMetadata as generateDetailMetadata,
 } from '../[projectId]/page';
@@ -85,6 +90,21 @@ describe('novel project pages', () => {
       total_pages: 1,
       has_next: false,
       has_prev: false,
+    });
+    mocks.getChapter.mockReset();
+    mocks.getChapter.mockResolvedValue({
+      id: 'nc-route',
+      project_id: 'np-route',
+      volume_id: null,
+      chapter_number: 1,
+      title: 'Routed chapter',
+      summary: null,
+      status: 'DRAFT',
+      current_revision_id: null,
+      word_count: 0,
+      sort_order: 1,
+      gmt_created: '2026-12-20T10:00:00Z',
+      gmt_updated: '2026-12-21T10:00:00Z',
     });
   });
 
@@ -130,10 +150,33 @@ describe('novel project pages', () => {
     expect(await screen.findByText('Routed project')).toBeInTheDocument();
   });
 
+  it('loads the chapter detail page from the route ids', async () => {
+    render(
+      await NovelChapterDetailPage({
+        params: Promise.resolve({
+          projectId: 'np-route',
+          chapterId: 'nc-route',
+        }),
+      }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.getChapter).toHaveBeenCalledWith(
+        'np-route',
+        'nc-route',
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(await screen.findByText('Routed chapter')).toBeInTheDocument();
+  });
+
   it('exposes translated metadata for both pages', async () => {
     expect((await generateListMetadata()).title).toBe('metadata.title');
     expect((await generateDetailMetadata()).title).toBe(
       'detail.metadata.title',
+    );
+    expect((await generateChapterMetadata()).title).toBe(
+      'chapter_detail.metadata.title',
     );
   });
 });

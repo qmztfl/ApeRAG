@@ -164,6 +164,32 @@
       "next": "Next"
     }
   },
+  "chapter_detail": {
+    "metadata": {
+      "title": "Chapter details",
+      "description": "View the chapter metadata."
+    },
+    "title": "Chapter details",
+    "info_title": "Chapter information",
+    "back": "Back to project",
+    "loading": "Loading chapter…",
+    "not_found": {
+      "title": "Chapter not found",
+      "description": "The chapter may have been deleted, or you do not have access."
+    },
+    "error": {
+      "title": "Failed to load the chapter",
+      "description": "Please try again in a moment.",
+      "retry": "Retry",
+      "unauthorized": "Your session has expired. Please sign in again."
+    },
+    "fields": {
+      "project": "Project",
+      "sort_order": "Sort order",
+      "current_revision_id": "Current revision ID"
+    },
+    "revision_none": "No revision yet"
+  },
   "detail": {
     "metadata": {
       "title": "Novel Project",

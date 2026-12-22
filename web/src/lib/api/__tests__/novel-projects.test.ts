@@ -11,11 +11,13 @@ import {
   createNovelChapter,
   createNovelProject,
   deleteNovelProject,
+  getNovelChapter,
   getNovelProject,
   listNovelChapters,
   listNovelProjects,
   NOVEL_CHAPTERS_PAGE_SIZE,
   NOVEL_PROJECTS_PAGE_SIZE,
+  novelChapterPath,
   novelChaptersPath,
   novelProjectPath,
   novelProjectsPath,
@@ -35,6 +37,15 @@ describe('novel project paths', () => {
   it('nests the chapter collection under the project', () => {
     expect(novelChaptersPath('np-1')).toBe('/novel/projects/np-1/chapters');
     expect(novelChaptersPath('a/b')).toBe('/novel/projects/a%2Fb/chapters');
+  });
+
+  it('nests a single chapter under its project', () => {
+    expect(novelChapterPath('np-1', 'nc-1')).toBe(
+      '/novel/projects/np-1/chapters/nc-1',
+    );
+    expect(novelChapterPath('np-1', 'a/b')).toBe(
+      '/novel/projects/np-1/chapters/a%2Fb',
+    );
   });
 });
 
@@ -290,5 +301,31 @@ describe('createNovelChapter', () => {
     await expect(createNovelChapter('np-1', { title: 'Opening' })).rejects.toBe(
       error,
     );
+  });
+});
+
+describe('getNovelChapter', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests a single chapter of a project', async () => {
+    const signal = new AbortController().signal;
+    get.mockResolvedValue({ data: { id: 'nc-1', project_id: 'np-1' } });
+
+    const result = await getNovelChapter('np-1', 'nc-1', signal);
+
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1',
+      { timeout: 15000, signal },
+    );
+    expect(result.id).toBe('nc-1');
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    get.mockRejectedValue(error);
+
+    await expect(getNovelChapter('np-1', 'nc-1')).rejects.toBe(error);
   });
 });
