@@ -220,6 +220,38 @@
       }
     }
   },
+  "chapter_revisions": {
+    "title": "Revision history",
+    "loading": "Loading revision history…",
+    "empty": "No revisions yet.",
+    "revision": "Revision {number}",
+    "current": "Current revision",
+    "no_summary": "No change summary",
+    "fields": {
+      "source": "Source",
+      "word_count": "Words",
+      "created_by": "Author",
+      "created_at": "Created"
+    },
+    "source": {
+      "MANUAL": "Manual edit",
+      "IMPORT": "Import",
+      "AI_GENERATE": "AI generated",
+      "RESTORE": "Restore",
+      "unknown": "Other"
+    },
+    "pagination": {
+      "summary": "Page {page} of {total_pages} · {total} revisions",
+      "previous": "Previous",
+      "next": "Next"
+    },
+    "error": {
+      "title": "Failed to load the revision history",
+      "description": "Please try again in a moment.",
+      "retry": "Retry",
+      "unauthorized": "Your session has expired. Please sign in again."
+    }
+  },
   "detail": {
     "metadata": {
       "title": "Novel Project",

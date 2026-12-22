@@ -220,6 +220,38 @@
       }
     }
   },
+  "chapter_revisions": {
+    "title": "修订历史",
+    "loading": "正在加载修订历史…",
+    "empty": "暂无修订记录。",
+    "revision": "版本 {number}",
+    "current": "当前版本",
+    "no_summary": "无修改摘要",
+    "fields": {
+      "source": "来源",
+      "word_count": "字数",
+      "created_by": "创建者",
+      "created_at": "创建时间"
+    },
+    "source": {
+      "MANUAL": "手动编辑",
+      "IMPORT": "导入",
+      "AI_GENERATE": "AI 生成",
+      "RESTORE": "回滚",
+      "unknown": "其他"
+    },
+    "pagination": {
+      "summary": "第 {page} / {total_pages} 页 · 共 {total} 条",
+      "previous": "上一页",
+      "next": "下一页"
+    },
+    "error": {
+      "title": "加载修订历史失败",
+      "description": "请稍后重试。",
+      "retry": "重试",
+      "unauthorized": "登录状态已失效，请重新登录。"
+    }
+  },
   "detail": {
     "metadata": {
       "title": "小说项目详情",

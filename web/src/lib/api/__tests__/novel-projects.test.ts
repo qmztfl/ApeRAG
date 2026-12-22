@@ -14,6 +14,7 @@ import {
   getNovelChapter,
   getNovelChapterContent,
   getNovelProject,
+  listNovelChapterRevisions,
   listNovelChapters,
   listNovelProjects,
   NOVEL_CHAPTERS_PAGE_SIZE,
@@ -436,5 +437,71 @@ describe('saveNovelChapterContent', () => {
         base_revision_id: null,
       }),
     ).rejects.toBe(error);
+  });
+});
+
+describe('listNovelChapterRevisions', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests the revision history page of a chapter', async () => {
+    const signal = new AbortController().signal;
+    get.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'cr-2',
+            chapter_id: 'nc-1',
+            revision_number: 2,
+            content_hash: 'hash',
+            content_format: 'markdown',
+            word_count: 10,
+            change_summary: 'second',
+            source_type: 'MANUAL',
+            created_by: 'user-1',
+            gmt_created: '2026-12-22T10:00:00Z',
+          },
+        ],
+        total: 1,
+        page: 2,
+        page_size: 5,
+        total_pages: 1,
+        has_next: false,
+        has_prev: true,
+      },
+    });
+
+    const result = await listNovelChapterRevisions(
+      'np-1',
+      'nc-1',
+      { page: 2, page_size: 5 },
+      signal,
+    );
+
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/revisions',
+      { params: { page: 2, page_size: 5 }, timeout: 15000, signal },
+    );
+    expect(result.items[0].revision_number).toBe(2);
+    expect(result.has_prev).toBe(true);
+  });
+
+  it('omits pagination params when they are not provided', async () => {
+    get.mockResolvedValue({ data: { items: [] } });
+
+    await listNovelChapterRevisions('np-1', 'nc-1');
+
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/revisions',
+      { params: {}, timeout: 15000, signal: undefined },
+    );
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    get.mockRejectedValue(error);
+
+    await expect(listNovelChapterRevisions('np-1', 'nc-1')).rejects.toBe(error);
   });
 });

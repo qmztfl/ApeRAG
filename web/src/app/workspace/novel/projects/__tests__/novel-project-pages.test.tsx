@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   listChapters: vi.fn(),
   getChapter: vi.fn(),
   getChapterContent: vi.fn(),
+  listRevisions: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -20,6 +21,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     listNovelChapters: mocks.listChapters,
     getNovelChapter: mocks.getChapter,
     getNovelChapterContent: mocks.getChapterContent,
+    listNovelChapterRevisions: mocks.listRevisions,
   };
 });
 
@@ -113,6 +115,16 @@ describe('novel project pages', () => {
       chapter_id: 'nc-route',
       current_revision_id: null,
       content: null,
+    });
+    mocks.listRevisions.mockReset();
+    mocks.listRevisions.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
     });
   });
 

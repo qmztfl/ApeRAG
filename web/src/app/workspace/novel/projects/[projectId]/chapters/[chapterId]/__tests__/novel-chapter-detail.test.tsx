@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   getContent: vi.fn(),
   saveContent: vi.fn(),
+  listRevisions: vi.fn(),
   format: {
     dateTime: (value: Date | string) => new Date(value).toISOString(),
   },
@@ -20,6 +21,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     getNovelChapter: mocks.get,
     getNovelChapterContent: mocks.getContent,
     saveNovelChapterContent: mocks.saveContent,
+    listNovelChapterRevisions: mocks.listRevisions,
   };
 });
 
@@ -59,6 +61,16 @@ describe('NovelChapterDetail', () => {
       content: null,
     });
     mocks.saveContent.mockReset();
+    mocks.listRevisions.mockReset();
+    mocks.listRevisions.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
   });
 
   it('shows a loading state while the chapter is fetched', () => {
@@ -255,9 +267,13 @@ describe('NovelChapterDetail', () => {
     render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
 
     expect(await screen.findByText('Opening')).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'chapter_detail.content.loading',
-    );
+    expect(
+      screen
+        .getAllByRole('status')
+        .some((element) =>
+          element.textContent?.includes('chapter_detail.content.loading'),
+        ),
+    ).toBe(true);
   });
 
   it('keeps the metadata when the body request returns 404', async () => {
@@ -672,6 +688,158 @@ describe('NovelChapterDetail', () => {
     expect(await screen.findByText('Other body')).toBeInTheDocument();
     expect(
       screen.queryByLabelText('chapter_detail.content.editor.label'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows the revision history and marks the current revision', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.listRevisions.mockResolvedValue({
+      items: [
+        {
+          id: 'cr-1',
+          chapter_id: 'chapter-1',
+          revision_number: 2,
+          content_hash: 'hash',
+          content_format: 'markdown',
+          word_count: 10,
+          change_summary: 'Tightened prose',
+          source_type: 'MANUAL',
+          created_by: 'user-1',
+          gmt_created: '2026-12-22T10:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_revisions.title'),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText('chapter_revisions.revision'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Tightened prose')).toBeInTheDocument();
+    expect(screen.getByText('chapter_revisions.current')).toBeInTheDocument();
+    expect(mocks.listRevisions).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('refreshes the revision history first page after saving', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+    mocks.saveContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-2',
+      revision_number: 2,
+      current_revision_id: 'cr-2',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-22T10:00:00Z',
+      document_sync_status: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    expect(mocks.listRevisions).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    await waitFor(() => expect(mocks.saveContent).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.listRevisions).toHaveBeenCalledTimes(2));
+    expect(mocks.listRevisions).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('loads only the newly selected chapter history', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.listRevisions.mockResolvedValue({
+      items: [
+        {
+          id: 'cr-1',
+          chapter_id: 'chapter-1',
+          revision_number: 1,
+          content_hash: 'hash',
+          content_format: 'markdown',
+          word_count: 1,
+          change_summary: null,
+          source_type: 'MANUAL',
+          created_by: null,
+          gmt_created: '2026-12-22T10:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('chapter_revisions.current');
+
+    mocks.get.mockResolvedValue({
+      ...chapter,
+      id: 'chapter-2',
+      title: 'Second',
+      current_revision_id: null,
+    });
+    mocks.listRevisions.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+
+    await waitFor(() =>
+      expect(mocks.listRevisions).toHaveBeenLastCalledWith(
+        'project-1',
+        'chapter-2',
+        { page: 1, page_size: 20 },
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(
+      await screen.findByText('chapter_revisions.empty'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.current'),
     ).not.toBeInTheDocument();
   });
 });

@@ -122,6 +122,36 @@ export interface NovelChapterRevisionResult {
   document_sync_status: string | null;
 }
 
+export interface NovelRevisionItem {
+  id: string;
+  chapter_id: string;
+  revision_number: number;
+  content_hash: string;
+  content_format: string | null;
+  word_count: number;
+  change_summary: string | null;
+  source_type: string | null;
+  created_by: string | null;
+  gmt_created: string;
+}
+
+export interface NovelRevisionListResult {
+  items: NovelRevisionItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_next: boolean;
+  has_prev: boolean;
+}
+
+export interface NovelRevisionQuery {
+  page?: number;
+  page_size?: number;
+}
+
+export const NOVEL_REVISIONS_PAGE_SIZE = 20;
+
 const REQUEST_TIMEOUT_MS = 15000;
 
 export const NOVEL_PROJECTS_PAGE_SIZE = 20;
@@ -287,6 +317,24 @@ export async function saveNovelChapterContent(
     `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/content`,
     payload,
     {
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
+}
+
+export async function listNovelChapterRevisions(
+  projectId: string,
+  chapterId: string,
+  query: NovelRevisionQuery = {},
+  signal?: AbortSignal,
+): Promise<NovelRevisionListResult> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.get<NovelRevisionListResult>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions`,
+    {
+      params: query,
       timeout: REQUEST_TIMEOUT_MS,
       signal,
     },

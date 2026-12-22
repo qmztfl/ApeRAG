@@ -26,6 +26,7 @@ import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import { NovelChapterRevisions } from './novel-chapter-revisions';
 
 type LoadStatus = 'loading' | 'success' | 'error' | 'not_found';
 
@@ -67,6 +68,7 @@ export function NovelChapterDetail({
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<NovelApiErrorInfo | null>(null);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
 
   const errorFallback = t('chapter_detail.error.description');
   const contentErrorFallback = t('chapter_detail.content.error.description');
@@ -185,6 +187,8 @@ export function NovelChapterDetail({
       setDraft('');
       setReloadKey((key) => key + 1);
       setContentReloadKey((key) => key + 1);
+      // Remount the history at page 1 so the new revision shows up first.
+      setHistoryRefreshKey((key) => key + 1);
     } catch (error) {
       setSaveError(
         getNovelApiErrorInfo(
@@ -496,6 +500,14 @@ export function NovelChapterDetail({
           ) : null}
         </CardContent>
       </Card>
+
+      <NovelChapterRevisions
+        // Remount on chapter switch (page 1) and after a save (fresh first page).
+        key={`${projectId}:${chapterId}:${historyRefreshKey}`}
+        projectId={projectId}
+        chapterId={chapterId}
+        currentRevisionId={chapter.current_revision_id}
+      />
     </div>
   );
 }
