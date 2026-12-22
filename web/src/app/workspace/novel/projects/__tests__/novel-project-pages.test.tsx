@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   get: vi.fn(),
+  listChapters: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -14,6 +15,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     ...actual,
     listNovelProjects: mocks.list,
     getNovelProject: mocks.get,
+    listNovelChapters: mocks.listChapters,
   };
 });
 
@@ -74,6 +76,16 @@ describe('novel project pages', () => {
   beforeEach(() => {
     mocks.list.mockReset();
     mocks.get.mockReset();
+    mocks.listChapters.mockReset();
+    mocks.listChapters.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
   });
 
   it('renders the list page and requests the first page', async () => {

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   update: vi.fn(),
   remove: vi.fn(),
+  listChapters: vi.fn(),
   push: vi.fn(),
 }));
 
@@ -18,6 +19,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     getNovelProject: mocks.get,
     updateNovelProject: mocks.update,
     deleteNovelProject: mocks.remove,
+    listNovelChapters: mocks.listChapters,
   };
 });
 
@@ -51,12 +53,39 @@ const project: NovelProjectDetailData = {
   settings: { tone: 'dark', nested: { level: 2 } },
 };
 
+const emptyChapters = {
+  items: [],
+  total: 0,
+  page: 1,
+  page_size: 20,
+  total_pages: 1,
+  has_next: false,
+  has_prev: false,
+};
+
+const chapter = {
+  id: 'chapter-1',
+  project_id: 'project-1',
+  volume_id: null,
+  chapter_number: 1,
+  title: 'Opening',
+  summary: 'It begins.',
+  status: 'DRAFT' as const,
+  current_revision_id: null,
+  word_count: 1250,
+  sort_order: 1,
+  gmt_created: '2026-12-20T10:00:00Z',
+  gmt_updated: '2026-12-21T10:00:00Z',
+};
+
 describe('NovelProjectDetail', () => {
   beforeEach(() => {
     mocks.get.mockReset();
     mocks.update.mockReset();
     mocks.remove.mockReset();
     mocks.push.mockReset();
+    mocks.listChapters.mockReset();
+    mocks.listChapters.mockResolvedValue(emptyChapters);
   });
 
   it('shows a loading state before the project is fetched', () => {
@@ -225,5 +254,55 @@ describe('NovelProjectDetail', () => {
     expect(await screen.findByText('delete.error.title')).toBeInTheDocument();
     expect(mocks.push).not.toHaveBeenCalled();
     expect(screen.getAllByText('Alpha').length).toBeGreaterThan(0);
+  });
+
+  it('renders the chapter list of the loaded project', async () => {
+    mocks.get.mockResolvedValue(project);
+    mocks.listChapters.mockResolvedValue({
+      ...emptyChapters,
+      items: [chapter],
+      total: 1,
+    });
+
+    render(<NovelProjectDetail projectId="project-1" />);
+
+    expect(await screen.findByText('Opening')).toBeInTheDocument();
+    expect(screen.getByText('chapters.title')).toBeInTheDocument();
+    expect(mocks.listChapters).toHaveBeenCalledWith(
+      'project-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('does not reuse chapter data when the route project id changes', async () => {
+    mocks.get.mockResolvedValue(project);
+    mocks.listChapters.mockImplementation((projectId: string) =>
+      Promise.resolve({
+        ...emptyChapters,
+        items: [
+          {
+            ...chapter,
+            id: `chapter-${projectId}`,
+            project_id: projectId,
+            title: projectId === 'project-1' ? 'Alpha chapter' : 'Beta chapter',
+          },
+        ],
+        total: 1,
+      }),
+    );
+
+    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    expect(await screen.findByText('Alpha chapter')).toBeInTheDocument();
+
+    rerender(<NovelProjectDetail projectId="project-2" />);
+
+    expect(await screen.findByText('Beta chapter')).toBeInTheDocument();
+    expect(screen.queryByText('Alpha chapter')).not.toBeInTheDocument();
+    expect(mocks.listChapters).toHaveBeenLastCalledWith(
+      'project-2',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
   });
 });

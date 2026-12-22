@@ -11,8 +11,11 @@ import {
   createNovelProject,
   deleteNovelProject,
   getNovelProject,
+  listNovelChapters,
   listNovelProjects,
+  NOVEL_CHAPTERS_PAGE_SIZE,
   NOVEL_PROJECTS_PAGE_SIZE,
+  novelChaptersPath,
   novelProjectPath,
   novelProjectsPath,
   updateNovelProject,
@@ -26,6 +29,11 @@ describe('novel project paths', () => {
 
   it('encodes the project id so it cannot escape the route segment', () => {
     expect(novelProjectPath('a/b')).toBe('/novel/projects/a%2Fb');
+  });
+
+  it('nests the chapter collection under the project', () => {
+    expect(novelChaptersPath('np-1')).toBe('/novel/projects/np-1/chapters');
+    expect(novelChaptersPath('a/b')).toBe('/novel/projects/a%2Fb/chapters');
   });
 });
 
@@ -179,5 +187,58 @@ describe('deleteNovelProject', () => {
     del.mockRejectedValue(error);
 
     await expect(deleteNovelProject('np-1')).rejects.toBe(error);
+  });
+});
+
+describe('listNovelChapters', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests the chapter collection of a project', async () => {
+    const signal = new AbortController().signal;
+    get.mockResolvedValue({
+      data: {
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: NOVEL_CHAPTERS_PAGE_SIZE,
+        total_pages: 1,
+        has_next: false,
+        has_prev: false,
+      },
+    });
+
+    const result = await listNovelChapters(
+      'np-1',
+      { page: 2, status: 'ACTIVE' },
+      signal,
+    );
+
+    expect(get).toHaveBeenCalledWith('/api/v1/novel/projects/np-1/chapters', {
+      params: { page: 2, status: 'ACTIVE' },
+      timeout: 15000,
+      signal,
+    });
+    expect(result.total_pages).toBe(1);
+  });
+
+  it('omits optional filters when they are not set', async () => {
+    get.mockResolvedValue({ data: { items: [] } });
+
+    await listNovelChapters('np-1');
+
+    expect(get).toHaveBeenCalledWith('/api/v1/novel/projects/np-1/chapters', {
+      params: {},
+      timeout: 15000,
+      signal: undefined,
+    });
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    get.mockRejectedValue(error);
+
+    await expect(listNovelChapters('np-1')).rejects.toBe(error);
   });
 });

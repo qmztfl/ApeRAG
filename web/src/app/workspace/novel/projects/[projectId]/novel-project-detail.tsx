@@ -21,6 +21,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { NovelProjectDeleteDialog } from '../novel-project-delete-dialog';
+import { NovelChapterList } from './novel-chapter-list';
 import { NovelProjectEditDialog } from './novel-project-edit-dialog';
 
 type LoadStatus = 'loading' | 'success' | 'error' | 'not_found';
@@ -232,6 +233,8 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
           </dl>
         </CardContent>
       </Card>
+
+      <NovelChapterList key={projectId} projectId={projectId} />
 
       <Card className="gap-3 rounded-md">
         <CardHeader className="px-4">

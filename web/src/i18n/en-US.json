@@ -867,6 +867,37 @@
         "not_found": "The project does not exist, or you no longer have access."
       }
     },
+    "chapters": {
+      "title": "Chapters",
+      "filters": {
+        "status": "Chapter status"
+      },
+      "loading": "Loading chapters…",
+      "total": "Total chapters: {total}",
+      "empty": {
+        "title": "No chapters",
+        "description": "No chapters match the current filters."
+      },
+      "error": {
+        "title": "Failed to load chapters",
+        "description": "Please try again in a moment.",
+        "retry": "Retry",
+        "unauthorized": "Your session has expired. Please sign in again."
+      },
+      "fields": {
+        "chapter_number": "No.",
+        "word_count": "Words",
+        "volume": "Volume",
+        "updated_at": "Updated at"
+      },
+      "volume_none": "No volume",
+      "no_summary": "No summary",
+      "pagination": {
+        "summary": "Page {page} of {total_pages} · {total} chapters",
+        "previous": "Previous",
+        "next": "Next"
+      }
+    },
     "detail": {
       "metadata": {
         "title": "Novel Project",

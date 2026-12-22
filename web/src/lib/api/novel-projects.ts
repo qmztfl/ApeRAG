@@ -56,9 +56,45 @@ export interface NovelProjectUpdatePayload {
   settings?: Record<string, unknown> | null;
 }
 
+export type NovelChapterStatus = 'DRAFT' | 'ACTIVE' | 'ARCHIVED';
+
+export interface NovelChapterItem {
+  id: string;
+  project_id: string;
+  volume_id: string | null;
+  chapter_number: number;
+  title: string;
+  summary: string | null;
+  status: NovelChapterStatus;
+  current_revision_id: string | null;
+  word_count: number;
+  sort_order: number;
+  gmt_created: string;
+  gmt_updated: string;
+}
+
+export interface NovelChapterListResult {
+  items: NovelChapterItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_next: boolean;
+  has_prev: boolean;
+}
+
+export interface NovelChapterQuery {
+  page?: number;
+  page_size?: number;
+  volume_id?: string;
+  status?: NovelChapterStatus;
+}
+
 const REQUEST_TIMEOUT_MS = 15000;
 
 export const NOVEL_PROJECTS_PAGE_SIZE = 20;
+
+export const NOVEL_CHAPTERS_PAGE_SIZE = 20;
 
 export function novelProjectsPath(): string {
   return '/novel/projects';
@@ -66,6 +102,10 @@ export function novelProjectsPath(): string {
 
 export function novelProjectPath(projectId: string): string {
   return `/novel/projects/${encodeURIComponent(projectId)}`;
+}
+
+export function novelChaptersPath(projectId: string): string {
+  return `${novelProjectPath(projectId)}/chapters`;
 }
 
 export async function listNovelProjects(
@@ -134,4 +174,21 @@ export async function deleteNovelProject(projectId: string): Promise<void> {
   await axios.delete(`${basePath}/api/v1${novelProjectPath(projectId)}`, {
     timeout: REQUEST_TIMEOUT_MS,
   });
+}
+
+export async function listNovelChapters(
+  projectId: string,
+  query: NovelChapterQuery = {},
+  signal?: AbortSignal,
+): Promise<NovelChapterListResult> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.get<NovelChapterListResult>(
+    `${basePath}/api/v1${novelChaptersPath(projectId)}`,
+    {
+      params: query,
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
 }
