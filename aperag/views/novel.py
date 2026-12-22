@@ -226,6 +226,14 @@ class NovelRevisionContent(BaseModel):
     gmt_created: datetime
 
 
+class NovelRevisionRestoreRequest(BaseModel):
+    """Restore request; the body is optional and only carries a summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    change_summary: Optional[str] = None
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -630,6 +638,47 @@ async def get_novel_revision_content_view(
         word_count=revision.word_count,
         content_hash=revision.content_hash,
         gmt_created=revision.gmt_created,
+    )
+
+
+@router.post(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/revisions/{revision_id}/restore",
+    tags=["novel"],
+    summary="Restore a historical revision as a new current revision",
+)
+async def restore_novel_chapter_revision_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    payload: Optional[NovelRevisionRestoreRequest] = None,
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    revision_service: ChapterRevisionService = Depends(get_chapter_revision_service),
+) -> NovelChapterRevisionResult:
+    # Project scope / ownership first, then let rollback_to_revision re-check
+    # ownership and reuse save_revision's atomic write (including its
+    # optimistic concurrency check) instead of duplicating that logic here.
+    await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    revision = await revision_service.rollback_to_revision(
+        chapter_id=chapter_id,
+        user_id=str(user.id),
+        target_revision_id=revision_id,
+        change_summary=payload.change_summary if payload else None,
+    )
+
+    chapter = await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+    return NovelChapterRevisionResult(
+        chapter_id=chapter.id,
+        revision_id=revision.id,
+        revision_number=revision.revision_number,
+        current_revision_id=revision.id,
+        word_count=revision.word_count,
+        content_hash=revision.content_hash,
+        created_by=revision.created_by,
+        gmt_created=revision.gmt_created,
+        document_sync_status=_enum_value(chapter.document_sync_status),
     )
 
 
