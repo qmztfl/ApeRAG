@@ -122,6 +122,20 @@ class NovelChapterService:
     async def get_chapter(self, chapter_id: str, user_id: str) -> NovelChapter:
         return await self._resolve_chapter(chapter_id, user_id)
 
+    async def get_project_chapter(self, project_id: str, chapter_id: str, user_id: str) -> NovelChapter:
+        """Load a chapter scoped to a project owned by ``user_id``.
+
+        The project is resolved first, so a missing / soft-deleted / foreign
+        project is reported exactly like the list and create endpoints, and a
+        chapter that belongs to another project is indistinguishable from a
+        missing one (no cross-project information leak).
+        """
+        await self._ensure_project_owner(project_id, user_id)
+        chapter = await self.db_ops.get_novel_chapter(chapter_id, project_id)
+        if chapter is None:
+            raise NovelChapterNotFoundException(chapter_id)
+        return chapter
+
     async def list_chapters(
         self,
         project_id: str,

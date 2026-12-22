@@ -377,6 +377,22 @@ async def create_novel_chapter_view(
 
 
 @router.get(
+    "/novel/projects/{project_id}/chapters/{chapter_id}",
+    tags=["novel"],
+    summary="Get a novel chapter",
+)
+async def get_novel_chapter_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    user: User = Depends(required_user),
+    service: NovelChapterService = Depends(get_novel_chapter_service),
+) -> NovelChapterItem:
+    chapter = await service.get_project_chapter(project_id, chapter_id, str(user.id))
+    return _chapter_item(chapter)
+
+
+@router.get(
     "/novel/projects/{project_id}/knowledge/entities",
     tags=["novel"],
     summary="List novel entity knowledge candidates",
