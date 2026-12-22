@@ -24,6 +24,7 @@ This is where the write concurrency rules live:
 - rolling back to an old revision always creates a *new* revision.
 """
 
+from dataclasses import dataclass
 from typing import Optional, Union
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +35,7 @@ from aperag.exceptions import (
     NovelConcurrentModificationException,
     NovelInvalidOperationException,
     NovelRevisionNotFoundException,
+    ValidationException,
 )
 from aperag.novel.content_store import NovelContentStore, novel_content_store
 from aperag.novel.diff import compute_diff, count_words, sha256_hex
@@ -46,6 +48,21 @@ from aperag.novel.repositories import (
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService, chapter_document_sync_service
 
 DEFAULT_CONTENT_FORMAT = "markdown"
+DEFAULT_REVISION_PAGE_SIZE = 20
+MAX_REVISION_PAGE_SIZE = 100
+
+
+@dataclass(frozen=True)
+class ChapterRevisionPage:
+    """One page of revision metadata plus the pagination metadata used by the API."""
+
+    items: list[ChapterRevision]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
 
 
 class _UnspecifiedBaseline:
@@ -266,6 +283,40 @@ class ChapterRevisionService:
     ) -> tuple[list[ChapterRevision], int]:
         await self._resolve_chapter(chapter_id, user_id)
         return await self.db_ops.list_chapter_revisions_by_chapter(chapter_id, page=page, page_size=page_size)
+
+    async def list_revisions_page(
+        self,
+        chapter_id: str,
+        user_id: str,
+        page: int = 1,
+        page_size: int = DEFAULT_REVISION_PAGE_SIZE,
+    ) -> ChapterRevisionPage:
+        """Page through revision metadata (newest first) with validated pagination.
+
+        This is additive: :meth:`list_revisions` keeps its existing
+        ``(items, total)`` contract for current callers.
+        """
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise ValidationException("page must be a positive integer", {"page": page})
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValidationException("page_size must be a positive integer", {"page_size": page_size})
+        if page_size > MAX_REVISION_PAGE_SIZE:
+            raise ValidationException(
+                "page_size exceeds the maximum",
+                {"page_size": page_size, "max": MAX_REVISION_PAGE_SIZE},
+            )
+
+        items, total = await self.list_revisions(chapter_id, user_id, page=page, page_size=page_size)
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+        return ChapterRevisionPage(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+            has_next=page < total_pages,
+            has_prev=page > 1,
+        )
 
     async def diff_revisions(self, from_revision_id: str, to_revision_id: str, user_id: str) -> dict:
         """Return a unified diff between two revisions of the same chapter."""

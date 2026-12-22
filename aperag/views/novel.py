@@ -190,6 +190,29 @@ class NovelChapterRevisionResult(BaseModel):
     document_sync_status: Optional[str] = None
 
 
+class NovelRevisionItem(BaseModel):
+    id: str
+    chapter_id: str
+    revision_number: int
+    content_hash: str
+    content_format: Optional[str] = None
+    word_count: int
+    change_summary: Optional[str] = None
+    source_type: Optional[str] = None
+    created_by: Optional[str] = None
+    gmt_created: datetime
+
+
+class NovelRevisionListResult(BaseModel):
+    items: list[NovelRevisionItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -248,6 +271,22 @@ def _chapter_item(chapter) -> NovelChapterItem:
         sort_order=chapter.sort_order,
         gmt_created=chapter.gmt_created,
         gmt_updated=chapter.gmt_updated,
+    )
+
+
+def _revision_item(revision) -> NovelRevisionItem:
+    # ``content_path`` and other storage internals are intentionally omitted.
+    return NovelRevisionItem(
+        id=revision.id,
+        chapter_id=revision.chapter_id,
+        revision_number=revision.revision_number,
+        content_hash=revision.content_hash,
+        content_format=revision.content_format,
+        word_count=revision.word_count,
+        change_summary=revision.change_summary,
+        source_type=_enum_value(revision.source_type),
+        created_by=revision.created_by,
+        gmt_created=revision.gmt_created,
     )
 
 
@@ -507,6 +546,41 @@ async def save_novel_chapter_content_view(
         created_by=revision.created_by,
         gmt_created=revision.gmt_created,
         document_sync_status=_enum_value(chapter.document_sync_status),
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/revisions",
+    tags=["novel"],
+    summary="List the revisions of a novel chapter",
+)
+async def list_novel_chapter_revisions_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    revision_service: ChapterRevisionService = Depends(get_chapter_revision_service),
+) -> NovelRevisionListResult:
+    # Enforce the URL project scope first (same 404 semantics as the chapter APIs).
+    await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    result = await revision_service.list_revisions_page(
+        chapter_id,
+        str(user.id),
+        page=page,
+        page_size=page_size,
+    )
+    return NovelRevisionListResult(
+        items=[_revision_item(revision) for revision in result.items],
+        total=result.total,
+        page=result.page,
+        page_size=result.page_size,
+        total_pages=result.total_pages,
+        has_next=result.has_next,
+        has_prev=result.has_prev,
     )
 
 
