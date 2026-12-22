@@ -128,6 +128,36 @@
     },
     "volume_none": "No volume",
     "no_summary": "No summary",
+    "create": {
+      "button": "Create chapter",
+      "title": "Create chapter",
+      "description": "Enter the basic chapter information. It will appear in the chapter list once created.",
+      "fields": {
+        "title": "Chapter title",
+        "chapter_number": "Chapter number",
+        "summary": "Summary",
+        "sort_order": "Sort order"
+      },
+      "hints": {
+        "chapter_number": "Leave empty to assign the next number automatically.",
+        "sort_order": "Leave empty to append it at the end."
+      },
+      "validation": {
+        "title_required": "Please enter a chapter title.",
+        "title_too_long": "The title must be 512 characters or fewer.",
+        "chapter_number_invalid": "The chapter number must be an integer of at least 1.",
+        "sort_order_invalid": "The sort order must be an integer of at least 0."
+      },
+      "submit": "Create",
+      "submitting": "Creating…",
+      "cancel": "Cancel",
+      "success": "Chapter created",
+      "error": {
+        "title": "Failed to create the chapter",
+        "description": "Please try again in a moment.",
+        "unauthorized": "Your session has expired. Please sign in again."
+      }
+    },
     "pagination": {
       "summary": "Page {page} of {total_pages} · {total} chapters",
       "previous": "Previous",

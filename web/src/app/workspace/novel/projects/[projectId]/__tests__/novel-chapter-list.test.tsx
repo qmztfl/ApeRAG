@@ -244,4 +244,45 @@ describe('NovelChapterList', () => {
     expect(await screen.findByText('chapters.error.title')).toBeInTheDocument();
     expect(screen.getByText('Opening')).toBeInTheDocument();
   });
+
+  it('renders a create button when the parent provides a handler', async () => {
+    mocks.list.mockResolvedValue(chapterResult());
+    const onCreate = vi.fn();
+
+    render(<NovelChapterList projectId="project-1" onCreate={onCreate} />);
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'chapters.create.button' }),
+    );
+
+    expect(onCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes the first unfiltered page when a creation is reported', async () => {
+    mocks.list.mockResolvedValue(chapterResult());
+
+    const { rerender } = render(
+      <NovelChapterList projectId="project-1" refreshToken={0} />,
+    );
+    await screen.findByText('Opening');
+
+    fireEvent.click(screen.getByRole('button', { name: 'status.ACTIVE' }));
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'project-1',
+        { page: 1, page_size: 20, status: 'ACTIVE' },
+        expect.any(AbortSignal),
+      ),
+    );
+
+    rerender(<NovelChapterList projectId="project-1" refreshToken={1} />);
+
+    await waitFor(() =>
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        'project-1',
+        { page: 1, page_size: 20 },
+        expect.any(AbortSignal),
+      ),
+    );
+  });
 });

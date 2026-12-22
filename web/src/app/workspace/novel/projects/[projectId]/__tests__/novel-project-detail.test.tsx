@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(),
   remove: vi.fn(),
   listChapters: vi.fn(),
+  createChapter: vi.fn(),
   push: vi.fn(),
 }));
 
@@ -20,6 +21,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     updateNovelProject: mocks.update,
     deleteNovelProject: mocks.remove,
     listNovelChapters: mocks.listChapters,
+    createNovelChapter: mocks.createChapter,
   };
 });
 
@@ -86,6 +88,7 @@ describe('NovelProjectDetail', () => {
     mocks.push.mockReset();
     mocks.listChapters.mockReset();
     mocks.listChapters.mockResolvedValue(emptyChapters);
+    mocks.createChapter.mockReset();
   });
 
   it('shows a loading state before the project is fetched', () => {
@@ -299,6 +302,57 @@ describe('NovelProjectDetail', () => {
 
     expect(await screen.findByText('Beta chapter')).toBeInTheDocument();
     expect(screen.queryByText('Alpha chapter')).not.toBeInTheDocument();
+    expect(mocks.listChapters).toHaveBeenLastCalledWith(
+      'project-2',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('creates a chapter from the chapter section and refreshes the list', async () => {
+    mocks.get.mockResolvedValue(project);
+    mocks.createChapter.mockResolvedValue(chapter);
+
+    render(<NovelProjectDetail projectId="project-1" />);
+    await screen.findByText('chapters.empty.title');
+    expect(mocks.listChapters).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapters.create.button' }),
+    );
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('chapters.create.fields.title'), {
+      target: { value: 'Opening' },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapters.create.submit' }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.createChapter).toHaveBeenCalledWith('project-1', {
+        title: 'Opening',
+      }),
+    );
+    await waitFor(() => expect(mocks.listChapters).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('closes the create chapter dialog when the route project changes', async () => {
+    mocks.get.mockResolvedValue(project);
+
+    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    await screen.findByText('chapters.empty.title');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapters.create.button' }),
+    );
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    rerender(<NovelProjectDetail projectId="project-2" />);
+    await screen.findByText('chapters.empty.title');
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(mocks.listChapters).toHaveBeenLastCalledWith(
       'project-2',
       { page: 1, page_size: 20 },

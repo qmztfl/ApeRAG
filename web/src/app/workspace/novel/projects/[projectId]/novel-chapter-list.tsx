@@ -13,7 +13,7 @@ import {
   NOVEL_CHAPTERS_PAGE_SIZE,
   listNovelChapters,
 } from '@/lib/api/novel-projects';
-import { CircleAlert, Inbox, LoaderCircle, RotateCw } from 'lucide-react';
+import { CircleAlert, Inbox, LoaderCircle, Plus, RotateCw } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import { useEffect, useState } from 'react';
 
@@ -34,7 +34,15 @@ function statusVariant(
   }
 }
 
-export function NovelChapterList({ projectId }: { projectId: string }) {
+export function NovelChapterList({
+  projectId,
+  refreshToken = 0,
+  onCreate,
+}: {
+  projectId: string;
+  refreshToken?: number;
+  onCreate?: () => void;
+}) {
   const t = useTranslations('page_novel_projects');
   const format = useFormatter();
 
@@ -44,6 +52,15 @@ export function NovelChapterList({ projectId }: { projectId: string }) {
   const [result, setResult] = useState<NovelChapterListResult | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [appliedRefreshToken, setAppliedRefreshToken] = useState(refreshToken);
+
+  // A newly created chapter may be hidden by the active filter, so clear the
+  // filter and return to the first page when the parent reports a creation.
+  if (appliedRefreshToken !== refreshToken) {
+    setAppliedRefreshToken(refreshToken);
+    setStatus(undefined);
+    setPage(1);
+  }
 
   const errorFallback = t('chapters.error.description');
 
@@ -84,7 +101,7 @@ export function NovelChapterList({ projectId }: { projectId: string }) {
       active = false;
       controller.abort();
     };
-  }, [projectId, page, status, reloadKey, errorFallback, t]);
+  }, [projectId, page, status, reloadKey, refreshToken, errorFallback, t]);
 
   const handleStatusChange = (next: NovelChapterStatus | undefined) => {
     setStatus(next);
@@ -237,8 +254,14 @@ export function NovelChapterList({ projectId }: { projectId: string }) {
 
   return (
     <Card className="gap-3 rounded-md">
-      <CardHeader className="px-4">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
         <CardTitle className="text-sm">{t('chapters.title')}</CardTitle>
+        {onCreate ? (
+          <Button type="button" size="sm" onClick={onCreate}>
+            <Plus />
+            {t('chapters.create.button')}
+          </Button>
+        ) : null}
       </CardHeader>
       <CardContent className="flex flex-col gap-3 px-4">
         <div

@@ -896,6 +896,36 @@
       },
       "volume_none": "未分卷",
       "no_summary": "暂无摘要",
+      "create": {
+        "button": "创建章节",
+        "title": "创建章节",
+        "description": "填写章节的基础信息，创建后可在章节列表中查看。",
+        "fields": {
+          "title": "章节标题",
+          "chapter_number": "章节编号",
+          "summary": "章节摘要",
+          "sort_order": "排序值"
+        },
+        "hints": {
+          "chapter_number": "留空则自动分配编号。",
+          "sort_order": "留空则自动排在末尾。"
+        },
+        "validation": {
+          "title_required": "请输入章节标题。",
+          "title_too_long": "标题不能超过 512 个字符。",
+          "chapter_number_invalid": "章节编号必须是不小于 1 的整数。",
+          "sort_order_invalid": "排序值必须是不小于 0 的整数。"
+        },
+        "submit": "创建",
+        "submitting": "创建中…",
+        "cancel": "取消",
+        "success": "章节创建成功",
+        "error": {
+          "title": "创建章节失败",
+          "description": "请稍后重试。",
+          "unauthorized": "登录状态已失效，请重新登录。"
+        }
+      },
       "pagination": {
         "summary": "第 {page} / {total_pages} 页，共 {total} 个章节",
         "previous": "上一页",

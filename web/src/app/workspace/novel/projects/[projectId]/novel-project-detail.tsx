@@ -21,6 +21,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { NovelProjectDeleteDialog } from '../novel-project-delete-dialog';
+import { NovelChapterCreateDialog } from './novel-chapter-create-dialog';
 import { NovelChapterList } from './novel-chapter-list';
 import { NovelProjectEditDialog } from './novel-project-edit-dialog';
 
@@ -50,6 +51,13 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
   const [reloadKey, setReloadKey] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [chapterCreateOpen, setChapterCreateOpen] = useState(false);
+  const [chapterRefreshToken, setChapterRefreshToken] = useState(0);
+
+  // Never carry a pending chapter creation over to another project.
+  useEffect(() => {
+    setChapterCreateOpen(false);
+  }, [projectId]);
 
   const errorFallback = t('detail.error.description');
 
@@ -234,7 +242,12 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
         </CardContent>
       </Card>
 
-      <NovelChapterList key={projectId} projectId={projectId} />
+      <NovelChapterList
+        key={projectId}
+        projectId={projectId}
+        refreshToken={chapterRefreshToken}
+        onCreate={() => setChapterCreateOpen(true)}
+      />
 
       <Card className="gap-3 rounded-md">
         <CardHeader className="px-4">
@@ -252,6 +265,13 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
           )}
         </CardContent>
       </Card>
+
+      <NovelChapterCreateDialog
+        open={chapterCreateOpen}
+        onOpenChange={setChapterCreateOpen}
+        projectId={projectId}
+        onCreated={() => setChapterRefreshToken((token) => token + 1)}
+      />
 
       <NovelProjectEditDialog
         open={editOpen}

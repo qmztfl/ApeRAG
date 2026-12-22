@@ -8,6 +8,7 @@ const del = vi.hoisted(() => vi.fn());
 vi.mock('axios', () => ({ default: { get, post, patch, delete: del } }));
 
 import {
+  createNovelChapter,
   createNovelProject,
   deleteNovelProject,
   getNovelProject,
@@ -240,5 +241,54 @@ describe('listNovelChapters', () => {
     get.mockRejectedValue(error);
 
     await expect(listNovelChapters('np-1')).rejects.toBe(error);
+  });
+});
+
+describe('createNovelChapter', () => {
+  beforeEach(() => {
+    post.mockReset();
+  });
+
+  it('posts the payload to the project chapter collection', async () => {
+    const payload = {
+      title: 'Opening',
+      chapter_number: 3,
+      summary: 'It begins.',
+      sort_order: 0,
+    };
+    post.mockResolvedValue({
+      data: { id: 'nc-1', project_id: 'np-1', ...payload },
+    });
+
+    const result = await createNovelChapter('np-1', payload);
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters',
+      payload,
+      { timeout: 15000 },
+    );
+    expect(result.id).toBe('nc-1');
+    expect(result.chapter_number).toBe(3);
+  });
+
+  it('omits optional fields the caller does not send', async () => {
+    post.mockResolvedValue({ data: { id: 'nc-1' } });
+
+    await createNovelChapter('np-1', { title: 'Opening' });
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters',
+      { title: 'Opening' },
+      { timeout: 15000 },
+    );
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    post.mockRejectedValue(error);
+
+    await expect(createNovelChapter('np-1', { title: 'Opening' })).rejects.toBe(
+      error,
+    );
   });
 });
