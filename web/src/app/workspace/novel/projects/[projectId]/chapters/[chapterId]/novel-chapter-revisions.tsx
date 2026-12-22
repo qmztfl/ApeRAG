@@ -12,16 +12,19 @@ import {
   getNovelChapterRevisionContent,
   listNovelChapterRevisions,
 } from '@/lib/api/novel-projects';
+import { buildDiffRows } from '@/lib/text-diff';
 import {
+  ArrowLeftRight,
   CircleAlert,
   Eye,
   EyeOff,
   History,
   LoaderCircle,
   RotateCw,
+  X,
 } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 
 type LoadStatus = 'loading' | 'success' | 'error';
 
@@ -62,9 +65,27 @@ export function NovelChapterRevisions({
   const [viewStatus, setViewStatus] = useState<ViewerStatus>('loading');
   const [viewError, setViewError] = useState('');
   const [viewReloadKey, setViewReloadKey] = useState(0);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [leftId, setLeftId] = useState<string | null>(null);
+  const [rightId, setRightId] = useState<string | null>(null);
+  const [leftContent, setLeftContent] = useState('');
+  const [rightContent, setRightContent] = useState('');
+  const [compareStatus, setCompareStatus] = useState<ViewerStatus>('loading');
+  const [compareError, setCompareError] = useState('');
+  const [compareReloadKey, setCompareReloadKey] = useState(0);
+  const [selectionNotice, setSelectionNotice] = useState(false);
+  const selectionRef = useRef<{ left: string | null; right: string | null }>({
+    left: null,
+    right: null,
+  });
 
   const errorFallback = t('chapter_revisions.error.description');
   const viewErrorFallback = t('chapter_revisions.viewer.error.description');
+  const compareErrorFallback = t('chapter_revisions.compare.error.description');
+
+  useEffect(() => {
+    selectionRef.current = { left: leftId, right: rightId };
+  }, [leftId, rightId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -82,6 +103,11 @@ export function NovelChapterRevisions({
         // Revisions can be added or removed elsewhere; fall back a page when
         // the requested page became empty.
         if (data.items.length === 0 && data.page > 1) {
+          if (selectionRef.current.left || selectionRef.current.right) {
+            setLeftId(null);
+            setRightId(null);
+            setSelectionNotice(true);
+          }
           setPage(data.page - 1);
           return;
         }
@@ -167,6 +193,125 @@ export function NovelChapterRevisions({
     viewErrorFallback,
     t,
   ]);
+
+  // Leave comparison mode (and drop any draft selection) when the chapter
+  // changes; the body requests are aborted by their own effect cleanup.
+  useEffect(() => {
+    setCompareOpen(false);
+    setLeftId(null);
+    setRightId(null);
+    setLeftContent('');
+    setRightContent('');
+    setCompareError('');
+    setSelectionNotice(false);
+  }, [projectId, chapterId]);
+
+  useEffect(() => {
+    if (!leftId || !rightId) {
+      setLeftContent('');
+      setRightContent('');
+      setCompareError('');
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+
+    setLeftContent('');
+    setRightContent('');
+    setCompareError('');
+    setCompareStatus('loading');
+    Promise.all([
+      getNovelChapterRevisionContent(
+        projectId,
+        chapterId,
+        leftId,
+        controller.signal,
+      ),
+      getNovelChapterRevisionContent(
+        projectId,
+        chapterId,
+        rightId,
+        controller.signal,
+      ),
+    ])
+      .then(([leftData, rightData]) => {
+        if (!active) return;
+        setLeftContent(leftData.content ?? '');
+        setRightContent(rightData.content ?? '');
+        setCompareStatus('success');
+      })
+      .catch((error) => {
+        if (!active || controller.signal.aborted) return;
+        const info = getNovelApiErrorInfo(error, compareErrorFallback);
+        setCompareError(
+          info.status === 404
+            ? t('chapter_revisions.compare.error.not_found')
+            : info.status === 401
+              ? t('chapter_revisions.compare.error.unauthorized')
+              : info.message,
+        );
+        setCompareStatus('error');
+      });
+
+    return () => {
+      // Ignore late responses from a pair the user already replaced.
+      active = false;
+      controller.abort();
+    };
+  }, [
+    projectId,
+    chapterId,
+    leftId,
+    rightId,
+    compareReloadKey,
+    compareErrorFallback,
+    t,
+  ]);
+
+  const clearSelection = () => {
+    setLeftId(null);
+    setRightId(null);
+  };
+
+  const exitCompare = () => {
+    setCompareOpen(false);
+    clearSelection();
+    setLeftContent('');
+    setRightContent('');
+    setCompareError('');
+    setSelectionNotice(false);
+  };
+
+  const selectForCompare = (revisionId: string) => {
+    setSelectionNotice(false);
+    if (leftId === revisionId) {
+      setLeftId(null);
+      return;
+    }
+    if (rightId === revisionId) {
+      setRightId(null);
+      return;
+    }
+    if (!leftId) {
+      setLeftId(revisionId);
+      return;
+    }
+    if (!rightId) {
+      setRightId(revisionId);
+      return;
+    }
+    // Both slots are taken: replace the right side with the new choice.
+    setRightId(revisionId);
+  };
+
+  const goToPage = (next: number) => {
+    if (leftId || rightId) {
+      clearSelection();
+      setSelectionNotice(true);
+    }
+    setPage(Math.max(1, next));
+  };
 
   const renderContent = () => {
     if (loadStatus === 'loading') {
@@ -255,6 +400,27 @@ export function NovelChapterRevisions({
                         ? t('chapter_revisions.hide')
                         : t('chapter_revisions.view')}
                     </Button>
+                    {compareOpen ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={
+                          leftId === revision.id || rightId === revision.id
+                            ? 'default'
+                            : 'outline'
+                        }
+                        aria-pressed={
+                          leftId === revision.id || rightId === revision.id
+                        }
+                        onClick={() => selectForCompare(revision.id)}
+                      >
+                        {leftId === revision.id
+                          ? t('chapter_revisions.compare.left')
+                          : rightId === revision.id
+                            ? t('chapter_revisions.compare.right')
+                            : t('chapter_revisions.compare.select')}
+                      </Button>
+                    ) : null}
                   </div>
                   <p className="text-muted-foreground line-clamp-2 text-sm break-words">
                     {revision.change_summary ||
@@ -377,7 +543,7 @@ export function NovelChapterRevisions({
               variant="outline"
               size="sm"
               disabled={!result.has_prev}
-              onClick={() => setPage((current) => Math.max(1, current - 1))}
+              onClick={() => goToPage(page - 1)}
             >
               {t('chapter_revisions.pagination.previous')}
             </Button>
@@ -386,7 +552,7 @@ export function NovelChapterRevisions({
               variant="outline"
               size="sm"
               disabled={!result.has_next}
-              onClick={() => setPage((current) => current + 1)}
+              onClick={() => goToPage(page + 1)}
             >
               {t('chapter_revisions.pagination.next')}
             </Button>
@@ -396,14 +562,235 @@ export function NovelChapterRevisions({
     );
   };
 
+  const renderCompareVersion = (
+    label: string,
+    revisionId: string | null,
+    onClear: () => void,
+  ) => {
+    const revision =
+      result?.items.find((item) => item.id === revisionId) ?? null;
+    return (
+      <div className="bg-muted/40 flex flex-col gap-1 rounded-md p-2">
+        <span className="text-sm font-medium">{label}</span>
+        {revision ? (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+            <span>
+              {t('chapter_revisions.revision', {
+                number: String(revision.revision_number),
+              })}
+            </span>
+            <span className="text-muted-foreground">
+              {format.dateTime(new Date(revision.gmt_created), 'medium')}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={t('chapter_revisions.compare.clear')}
+              onClick={onClear}
+            >
+              <X />
+            </Button>
+          </div>
+        ) : (
+          <span className="text-muted-foreground text-xs">
+            {t('chapter_revisions.compare.select')}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const renderCompare = () => {
+    const rows =
+      leftId && rightId ? buildDiffRows(leftContent, rightContent) : [];
+    const identical =
+      Boolean(leftId && rightId) && leftContent === rightContent;
+
+    return (
+      <div className="mb-4 flex flex-col gap-3 rounded-md border p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-col gap-1">
+            <span className="text-sm font-medium">
+              {t('chapter_revisions.compare.title')}
+            </span>
+            {selectionNotice ? (
+              <span className="text-muted-foreground text-xs">
+                {t('chapter_revisions.compare.reset')}
+              </span>
+            ) : null}
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={exitCompare}
+          >
+            <X />
+            {t('chapter_revisions.compare.exit')}
+          </Button>
+        </div>
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          {renderCompareVersion(
+            t('chapter_revisions.compare.left'),
+            leftId,
+            () => setLeftId(null),
+          )}
+          {renderCompareVersion(
+            t('chapter_revisions.compare.right'),
+            rightId,
+            () => setRightId(null),
+          )}
+        </div>
+
+        {!leftId || !rightId ? (
+          <p className="text-muted-foreground text-sm">
+            {t('chapter_revisions.compare.hint')}
+          </p>
+        ) : compareStatus === 'loading' ? (
+          <div
+            role="status"
+            className="text-muted-foreground flex items-center gap-2 py-4 text-sm"
+          >
+            <LoaderCircle className="size-4 animate-spin" />
+            <span>{t('chapter_revisions.compare.loading')}</span>
+          </div>
+        ) : compareStatus === 'error' ? (
+          <Alert variant="destructive">
+            <CircleAlert />
+            <AlertTitle>
+              {t('chapter_revisions.compare.error.title')}
+            </AlertTitle>
+            <AlertDescription className="gap-2">
+              <p className="break-words">
+                {compareError || compareErrorFallback}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setCompareReloadKey((key) => key + 1)}
+              >
+                <RotateCw />
+                {t('chapter_revisions.compare.error.retry')}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : identical ? (
+          <p className="text-muted-foreground text-sm">
+            {t('chapter_revisions.compare.identical')}
+          </p>
+        ) : (
+          <>
+            <div className="text-muted-foreground flex flex-wrap items-center gap-3 text-xs">
+              <span className="flex items-center gap-1">
+                <span
+                  aria-hidden
+                  className="inline-block size-2 rounded-full bg-red-500/70"
+                />
+                {t('chapter_revisions.compare.legend.removed')}
+              </span>
+              <span className="flex items-center gap-1">
+                <span
+                  aria-hidden
+                  className="inline-block size-2 rounded-full bg-green-500/70"
+                />
+                {t('chapter_revisions.compare.legend.added')}
+              </span>
+              <span className="flex items-center gap-1">
+                <span
+                  aria-hidden
+                  className="bg-muted-foreground/40 inline-block size-2 rounded-full"
+                />
+                {t('chapter_revisions.compare.legend.same')}
+              </span>
+            </div>
+
+            <div className="max-h-[32rem] overflow-auto rounded-md border">
+              <div className="grid grid-cols-1 text-sm sm:grid-cols-2">
+                {rows.map((row, index) => (
+                  <Fragment key={index}>
+                    <div
+                      className={`border-b px-2 py-1 break-words whitespace-pre-wrap ${
+                        row.type === 'removed' || row.type === 'changed'
+                          ? 'bg-red-500/10'
+                          : ''
+                      }`}
+                    >
+                      {row.left !== null ? (
+                        <>
+                          {row.type === 'same' ? null : (
+                            <span className="sr-only">
+                              {t('chapter_revisions.compare.legend.removed')}
+                              :{' '}
+                            </span>
+                          )}
+                          {row.left}
+                        </>
+                      ) : null}
+                    </div>
+                    <div
+                      className={`border-b px-2 py-1 break-words whitespace-pre-wrap sm:border-l ${
+                        row.type === 'added' || row.type === 'changed'
+                          ? 'bg-green-500/10'
+                          : ''
+                      }`}
+                    >
+                      {row.right !== null ? (
+                        <>
+                          {row.type === 'added' || row.type === 'changed' ? (
+                            <span className="sr-only">
+                              {t('chapter_revisions.compare.legend.added')}
+                              :{' '}
+                            </span>
+                          ) : null}
+                          {row.right}
+                        </>
+                      ) : null}
+                    </div>
+                  </Fragment>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
   return (
     <Card className="gap-3 rounded-md">
-      <CardHeader className="px-4">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
         <CardTitle className="text-sm">
           {t('chapter_revisions.title')}
         </CardTitle>
+        {loadStatus === 'success' && result && result.items.length > 0 ? (
+          <Button
+            type="button"
+            size="sm"
+            variant={compareOpen ? 'default' : 'outline'}
+            aria-pressed={compareOpen}
+            onClick={() => {
+              if (compareOpen) {
+                exitCompare();
+              } else {
+                setSelectionNotice(false);
+                setCompareOpen(true);
+              }
+            }}
+          >
+            <ArrowLeftRight />
+            {compareOpen
+              ? t('chapter_revisions.compare.exit')
+              : t('chapter_revisions.compare.button')}
+          </Button>
+        ) : null}
       </CardHeader>
-      <CardContent className="px-4">{renderContent()}</CardContent>
+      <CardContent className="px-4">
+        {compareOpen ? renderCompare() : null}
+        {renderContent()}
+      </CardContent>
     </Card>
   );
 }

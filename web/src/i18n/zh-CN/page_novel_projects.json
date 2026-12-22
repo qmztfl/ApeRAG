@@ -241,6 +241,31 @@
         "not_found": "该修订版本或其正文已不可访问。"
       }
     },
+    "compare": {
+      "title": "版本对比",
+      "button": "对比版本",
+      "exit": "退出对比",
+      "select": "选择版本",
+      "left": "左侧版本",
+      "right": "右侧版本",
+      "clear": "清除该版本",
+      "hint": "请选择两个不同的历史版本进行对比。",
+      "loading": "正在加载对比正文…",
+      "identical": "两个版本的正文相同。",
+      "reset": "翻页后已重置所选的对比版本，请重新选择。",
+      "legend": {
+        "removed": "删除内容",
+        "added": "新增内容",
+        "same": "未变化内容"
+      },
+      "error": {
+        "title": "加载对比正文失败",
+        "description": "请稍后重试。",
+        "retry": "重试",
+        "unauthorized": "登录状态已失效，请重新登录。",
+        "not_found": "所选修订版本或其正文已不可访问。"
+      }
+    },
     "fields": {
       "source": "来源",
       "word_count": "字数",

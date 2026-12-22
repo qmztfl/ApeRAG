@@ -685,4 +685,444 @@ describe('NovelChapterRevisions', () => {
       screen.queryByText('chapter_revisions.viewer.title:2'),
     ).not.toBeInTheDocument();
   });
+
+  it('enters comparison mode and shows the selection hint', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+
+    expect(
+      screen.getByText('chapter_revisions.compare.title'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.hint'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      }),
+    ).toHaveLength(2);
+    expect(mocks.getContent).not.toHaveBeenCalled();
+  });
+
+  it('compares two revisions and renders added and removed lines', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockImplementation(
+      (_projectId: string, _chapterId: string, revisionId: string) =>
+        Promise.resolve({
+          chapter_id: 'chapter-1',
+          revision_id: revisionId,
+          revision_number: revisionId === 'cr-1' ? 1 : 2,
+          content: revisionId === 'cr-1' ? 'same\nold line' : 'same\nnew line',
+          content_format: 'markdown',
+          word_count: 2,
+          content_hash: 'hash',
+          gmt_created: '2026-12-22T10:00:00Z',
+        }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('old line')).toBeInTheDocument();
+    expect(screen.getByText('new line')).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.legend.removed'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.legend.added'),
+    ).toBeInTheDocument();
+    expect(mocks.getContent).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-2',
+      expect.any(AbortSignal),
+    );
+    expect(mocks.getContent).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-1',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('cannot compare a revision with itself', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_revisions.compare.left' }),
+    );
+
+    expect(
+      screen.getByText('chapter_revisions.compare.hint'),
+    ).toBeInTheDocument();
+    expect(mocks.getContent).not.toHaveBeenCalled();
+  });
+
+  it('reports identical bodies instead of a diff', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-1',
+      revision_number: 1,
+      content: 'Same body',
+      content_format: 'markdown',
+      word_count: 2,
+      content_hash: 'hash',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.identical'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.legend.added'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows a comparison error and retries the same pair', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'boom' } },
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-1',
+        revision_number: 1,
+        content: 'Body',
+        content_format: 'markdown',
+        word_count: 1,
+        content_hash: 'hash',
+        gmt_created: '2026-12-22T10:00:00Z',
+      });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('boom')).toBeInTheDocument();
+
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-1',
+      revision_number: 1,
+      content: 'Body',
+      content_format: 'markdown',
+      word_count: 1,
+      content_hash: 'hash',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.error.retry',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.identical'),
+    ).toBeInTheDocument();
+  });
+
+  it('ignores a stale comparison pair after the selection changes', async () => {
+    mocks.list.mockResolvedValue(
+      listResult({
+        items: [
+          revision(),
+          revision({ id: 'cr-1', revision_number: 1 }),
+          revision({ id: 'cr-0', revision_number: 0 }),
+        ],
+        total: 3,
+      }),
+    );
+    let resolveStale: (value: unknown) => void = () => {};
+    const stalePair = new Promise((resolve) => {
+      resolveStale = resolve;
+    });
+    const response = (revisionId: string, content: string) => ({
+      chapter_id: 'chapter-1',
+      revision_id: revisionId,
+      revision_number: 2,
+      content,
+      content_format: 'markdown',
+      word_count: 2,
+      content_hash: 'hash',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+    mocks.getContent
+      .mockReturnValueOnce(stalePair)
+      .mockReturnValueOnce(stalePair)
+      .mockResolvedValue(response('cr-0', 'fresh right body'));
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    // Replace the right side while the first pair is still loading.
+    mocks.getContent.mockImplementation(
+      (_projectId: string, _chapterId: string, revisionId: string) =>
+        Promise.resolve(
+          response(
+            revisionId,
+            revisionId === 'cr-0' ? 'fresh right body' : 'fresh left body',
+          ),
+        ),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('fresh right body')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveStale(response('cr-1', 'stale right body'));
+    });
+
+    expect(screen.queryByText('stale right body')).not.toBeInTheDocument();
+    expect(screen.getByText('fresh right body')).toBeInTheDocument();
+  });
+
+  it('clears the selection and notifies when the page changes', async () => {
+    mocks.list
+      .mockResolvedValueOnce(
+        listResult({ total: 21, total_pages: 2, has_next: true }),
+      )
+      .mockResolvedValue(
+        listResult({
+          page: 2,
+          total: 21,
+          total_pages: 2,
+          has_prev: true,
+        }),
+      );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.pagination.next',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.reset'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'chapter_revisions.compare.left' }),
+    ).not.toBeInTheDocument();
+    expect(mocks.list).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 2, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('exits comparison mode and clears the selection', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.exit',
+      })[0],
+    );
+
+    expect(
+      screen.queryByText('chapter_revisions.compare.title'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'chapter_revisions.compare.left' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('leaves comparison mode when the chapter changes', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-2"
+        currentRevisionId={null}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.compare.title'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByText('chapter_revisions.compare.hint'),
+    ).not.toBeInTheDocument();
+  });
 });

@@ -1005,6 +1005,31 @@
           "not_found": "This revision or its content is no longer accessible."
         }
       },
+      "compare": {
+        "title": "Compare revisions",
+        "button": "Compare revisions",
+        "exit": "Exit comparison",
+        "select": "Select revision",
+        "left": "Left revision",
+        "right": "Right revision",
+        "clear": "Clear this revision",
+        "hint": "Select two different historical revisions to compare.",
+        "loading": "Loading the compared content…",
+        "identical": "Both revisions have the same content.",
+        "reset": "Changing the page cleared the compared revisions; please select them again.",
+        "legend": {
+          "removed": "Removed content",
+          "added": "Added content",
+          "same": "Unchanged content"
+        },
+        "error": {
+          "title": "Failed to load the compared content",
+          "description": "Please try again in a moment.",
+          "retry": "Retry",
+          "unauthorized": "Your session has expired. Please sign in again.",
+          "not_found": "A selected revision or its content is no longer accessible."
+        }
+      },
       "fields": {
         "source": "Source",
         "word_count": "Words",
