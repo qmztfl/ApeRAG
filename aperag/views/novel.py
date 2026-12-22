@@ -38,6 +38,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aperag.db.models import User
+from aperag.exceptions import NovelRevisionNotFoundException
+from aperag.service.chapter_revision_service import (
+    ChapterRevisionService,
+    chapter_revision_service,
+)
 from aperag.service.novel_chapter_service import (
     NovelChapterService,
     novel_chapter_service,
@@ -151,6 +156,14 @@ class NovelChapterCreate(BaseModel):
     sort_order: Optional[int] = Field(default=None, ge=0)
 
 
+class NovelChapterContent(BaseModel):
+    """Current body of a chapter; the storage path is never exposed."""
+
+    chapter_id: str
+    current_revision_id: Optional[str] = None
+    content: Optional[str] = None
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -164,6 +177,11 @@ def get_novel_project_service() -> NovelProjectService:
 def get_novel_chapter_service() -> NovelChapterService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_chapter_service
+
+
+def get_chapter_revision_service() -> ChapterRevisionService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return chapter_revision_service
 
 
 def _project_status_value(project) -> str:
@@ -390,6 +408,38 @@ async def get_novel_chapter_view(
 ) -> NovelChapterItem:
     chapter = await service.get_project_chapter(project_id, chapter_id, str(user.id))
     return _chapter_item(chapter)
+
+
+@router.get(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/content",
+    tags=["novel"],
+    summary="Get the current body of a novel chapter",
+)
+async def get_novel_chapter_content_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    revision_service: ChapterRevisionService = Depends(get_chapter_revision_service),
+) -> NovelChapterContent:
+    # The project scope and chapter ownership are validated first, so a
+    # foreign / missing project or chapter is reported with the usual 404.
+    chapter = await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    content = await revision_service.get_current_content(chapter_id, str(user.id))
+    if content is None:
+        if chapter.current_revision_id is not None:
+            # A dangling pointer is a data problem, not an empty chapter; it
+            # must not be reported as "no body yet".
+            raise NovelRevisionNotFoundException(chapter.current_revision_id)
+        return NovelChapterContent(chapter_id=chapter.id)
+
+    return NovelChapterContent(
+        chapter_id=chapter.id,
+        current_revision_id=chapter.current_revision_id,
+        content=content,
+    )
 
 
 @router.get(
