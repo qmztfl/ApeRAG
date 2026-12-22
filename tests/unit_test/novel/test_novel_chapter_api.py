@@ -25,10 +25,11 @@ models are the real implementations.
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import select
 
 from aperag.db.models import Role, User
 from aperag.exception_handlers import register_exception_handlers
-from aperag.novel.models import NovelChapterStatus
+from aperag.novel.models import NovelChapter, NovelChapterStatus
 from aperag.service.novel_chapter_service import NovelChapterService
 from aperag.service.novel_project_service import NovelProjectService
 from aperag.service.novel_volume_service import NovelVolumeService
@@ -328,3 +329,208 @@ async def test_list_chapters_ignores_client_supplied_user_id(client, app, projec
 
     assert response.status_code == 200
     assert [item["id"] for item in response.json()["items"]] == [chapter.id]
+
+
+# --------------------------------------------------------------------------- #
+# Create chapter
+# --------------------------------------------------------------------------- #
+async def test_create_chapter_returns_created_chapter(client, app, project_service):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    response = await client.post(_chapters_path(project.id), json={"title": "  Chapter 1  "})
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["id"].startswith("nc")
+    assert body["project_id"] == project.id
+    assert body["volume_id"] is None
+    assert body["chapter_number"] == 1
+    assert body["title"] == "Chapter 1"
+    assert body["summary"] is None
+    assert body["status"] == "DRAFT"
+    assert body["current_revision_id"] is None
+    assert body["word_count"] == 0
+    assert body["sort_order"] == 1
+    assert body["gmt_created"]
+    assert body["gmt_updated"]
+
+    # Internal bookkeeping fields are never exposed.
+    for hidden in ("gmt_deleted", "document_id", "document_sync_status", "document_synced_revision_id"):
+        assert hidden not in body
+
+    # The new chapter is immediately visible through the list API.
+    listed = await client.get(_chapters_path(project.id))
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()["items"]] == [body["id"]]
+    assert listed.json()["total"] == 1
+
+
+async def test_create_chapter_accepts_optional_fields(client, app, project_service, volume_service):
+    project = await _make_project(project_service)
+    volume = await volume_service.create_volume(project.id, USER, title="Vol 1")
+    _login(app)
+
+    response = await client.post(
+        _chapters_path(project.id),
+        json={
+            "title": "Chapter 5",
+            "chapter_number": 5,
+            "summary": "The story begins.",
+            "volume_id": volume.id,
+            "sort_order": 9,
+        },
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["chapter_number"] == 5
+    assert body["summary"] == "The story begins."
+    assert body["volume_id"] == volume.id
+    assert body["sort_order"] == 9
+
+
+async def test_create_chapter_assigns_increasing_numbers(client, app, project_service, chapter_service):
+    project = await _make_project(project_service)
+    await _make_chapter(chapter_service, project.id, title="First")
+    _login(app)
+
+    response = await client.post(_chapters_path(project.id), json={"title": "Second"})
+
+    assert response.status_code == 201
+    assert response.json()["chapter_number"] == 2
+    assert response.json()["sort_order"] == 2
+
+
+async def test_create_chapter_requires_authentication(client, project_service, chapter_service):
+    project = await _make_project(project_service)
+
+    response = await client.post(_chapters_path(project.id), json={"title": "Chapter"})
+
+    assert response.status_code == 401
+    _, total = await chapter_service.list_chapters(project.id, USER)
+    assert total == 0
+
+
+async def test_create_chapter_rejects_non_owner(client, app, project_service, chapter_service):
+    project = await _make_project(project_service)
+    _login(app, OTHER_USER)
+
+    response = await client.post(_chapters_path(project.id), json={"title": "Hijacked"})
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+    _, total = await chapter_service.list_chapters(project.id, USER)
+    assert total == 0
+
+
+async def test_create_chapter_missing_project_returns_404(client, app):
+    _login(app)
+
+    response = await client.post(_chapters_path("npmissing"), json={"title": "Chapter"})
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+
+
+async def test_create_chapter_soft_deleted_project_returns_404(client, app, project_service, novel_session):
+    project = await _make_project(project_service)
+    await project_service.delete_project(project.id, USER)
+    _login(app)
+
+    response = await client.post(_chapters_path(project.id), json={"title": "Chapter"})
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
+    stored = (
+        (await novel_session.execute(select(NovelChapter).where(NovelChapter.project_id == project.id))).scalars().all()
+    )
+    assert stored == []
+
+
+async def test_create_chapter_rejects_blank_title(client, app, project_service):
+    project = await _make_project(project_service)
+    _login(app)
+
+    response = await client.post(_chapters_path(project.id), json={"title": "   "})
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"title": ""},
+        {"title": "x" * 513},
+        {"title": "Chapter", "chapter_number": 0},
+        {"title": "Chapter", "chapter_number": "abc"},
+        {"title": "Chapter", "sort_order": -1},
+        {"title": "Chapter", "status": "ACTIVE"},
+        {"title": "Chapter", "user_id": OTHER_USER},
+        {"title": "Chapter", "id": "nc-forged"},
+        {"title": "Chapter", "current_revision_id": "cr-forged"},
+        {"title": "Chapter", "gmt_created": "2026-12-21T00:00:00Z"},
+    ],
+)
+async def test_create_chapter_rejects_invalid_payload(client, app, project_service, payload):
+    project = await _make_project(project_service)
+    _login(app)
+
+    response = await client.post(_chapters_path(project.id), json=payload)
+
+    assert response.status_code == 422
+
+
+async def test_create_chapter_rejects_unknown_volume(client, app, project_service):
+    project = await _make_project(project_service)
+    _login(app)
+
+    response = await client.post(
+        _chapters_path(project.id),
+        json={"title": "Chapter", "volume_id": "nvmissing"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_VOLUME_NOT_FOUND"
+
+
+async def test_create_chapter_rejects_volume_of_another_project(
+    client, app, project_service, volume_service, chapter_service
+):
+    project = await _make_project(project_service, title="P1")
+    other = await _make_project(project_service, title="P2")
+    foreign_volume = await volume_service.create_volume(other.id, USER, title="Foreign")
+    _login(app)
+
+    response = await client.post(
+        _chapters_path(project.id),
+        json={"title": "Chapter", "volume_id": foreign_volume.id},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOVEL_VOLUME_NOT_FOUND"
+    _, total = await chapter_service.list_chapters(project.id, USER)
+    assert total == 0
+
+
+async def test_create_chapter_rejects_duplicate_chapter_number_without_partial_write(
+    client, app, project_service, chapter_service
+):
+    project = await _make_project(project_service)
+    existing = await _make_chapter(chapter_service, project.id, title="Existing")
+    _login(app)
+
+    response = await client.post(
+        _chapters_path(project.id),
+        json={"title": "Duplicate", "chapter_number": existing.chapter_number},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error_code"] == "NOVEL_CHAPTER_NUMBER_CONFLICT"
+
+    items, total = await chapter_service.list_chapters(project.id, USER)
+    assert total == 1
+    assert [item.id for item in items] == [existing.id]
+    assert items[0].title == "Existing"

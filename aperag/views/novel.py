@@ -139,6 +139,18 @@ class NovelChapterListResult(BaseModel):
     has_prev: bool
 
 
+class NovelChapterCreate(BaseModel):
+    """Client-supplied chapter fields; ids, timestamps and revisions are server owned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=512)
+    chapter_number: Optional[int] = Field(default=None, ge=1)
+    summary: Optional[str] = None
+    volume_id: Optional[str] = None
+    sort_order: Optional[int] = Field(default=None, ge=0)
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -337,6 +349,31 @@ async def list_novel_chapters_view(
         has_next=result.has_next,
         has_prev=result.has_prev,
     )
+
+
+@router.post(
+    "/novel/projects/{project_id}/chapters",
+    status_code=201,
+    tags=["novel"],
+    summary="Create a novel chapter",
+)
+async def create_novel_chapter_view(
+    request: Request,
+    project_id: str,
+    payload: NovelChapterCreate,
+    user: User = Depends(required_user),
+    service: NovelChapterService = Depends(get_novel_chapter_service),
+) -> NovelChapterItem:
+    chapter = await service.create_chapter(
+        project_id,
+        str(user.id),
+        title=payload.title,
+        chapter_number=payload.chapter_number,
+        volume_id=payload.volume_id,
+        summary=payload.summary,
+        sort_order=payload.sort_order,
+    )
+    return _chapter_item(chapter)
 
 
 @router.get(
