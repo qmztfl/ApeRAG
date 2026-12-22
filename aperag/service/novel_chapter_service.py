@@ -15,6 +15,7 @@
 """Business service for novel chapters."""
 
 import logging
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 from sqlalchemy.exc import IntegrityError
@@ -29,9 +30,25 @@ from aperag.exceptions import (
     NovelVolumeNotFoundException,
     ValidationException,
 )
-from aperag.novel.models import NovelChapter
+from aperag.novel.models import NovelChapter, NovelChapterStatus
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CHAPTER_PAGE_SIZE = 20
+MAX_CHAPTER_PAGE_SIZE = 100
+
+
+@dataclass(frozen=True)
+class NovelChapterPage:
+    """One page of chapters plus the pagination metadata used by the API."""
+
+    items: list[NovelChapter]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
 
 
 class NovelChapterService:
@@ -117,6 +134,75 @@ class NovelChapterService:
         await self._ensure_project_owner(project_id, user_id)
         return await self.db_ops.list_novel_chapters_by_project(
             project_id=project_id, volume_id=volume_id, status=status, page=page, page_size=page_size
+        )
+
+    async def list_chapters_page(
+        self,
+        project_id: str,
+        user_id: str,
+        volume_id: Optional[str] = None,
+        status=None,
+        page: int = 1,
+        page_size: int = DEFAULT_CHAPTER_PAGE_SIZE,
+    ) -> NovelChapterPage:
+        """List chapters with validated pagination and API-ready metadata.
+
+        This is additive: :meth:`list_chapters` keeps its existing
+        ``(items, total)`` contract for current callers.
+        """
+        page, page_size = self._validate_pagination(page, page_size)
+        status = self._coerce_chapter_status(status)
+
+        items, total = await self.list_chapters(
+            project_id,
+            user_id,
+            volume_id=volume_id,
+            status=status.value if status is not None else None,
+            page=page,
+            page_size=page_size,
+        )
+
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+        return NovelChapterPage(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+            has_next=page < total_pages,
+            has_prev=page > 1,
+        )
+
+    @staticmethod
+    def _validate_pagination(page: int, page_size: int) -> Tuple[int, int]:
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise ValidationException("page must be a positive integer", {"page": page})
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValidationException("page_size must be a positive integer", {"page_size": page_size})
+        if page_size > MAX_CHAPTER_PAGE_SIZE:
+            raise ValidationException(
+                "page_size exceeds the maximum",
+                {"page_size": page_size, "max": MAX_CHAPTER_PAGE_SIZE},
+            )
+        return page, page_size
+
+    @staticmethod
+    def _coerce_chapter_status(status) -> Optional[NovelChapterStatus]:
+        if status is None:
+            return None
+        if isinstance(status, NovelChapterStatus):
+            return status
+        if isinstance(status, str):
+            try:
+                return NovelChapterStatus(status)
+            except ValueError as exc:
+                raise ValidationException(
+                    "status must be one of DRAFT, ACTIVE, ARCHIVED",
+                    {"status": status},
+                ) from exc
+        raise ValidationException(
+            "status must be one of DRAFT, ACTIVE, ARCHIVED",
+            {"status": status},
         )
 
     async def update_chapter(

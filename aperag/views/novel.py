@@ -38,6 +38,10 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aperag.db.models import User
+from aperag.service.novel_chapter_service import (
+    NovelChapterService,
+    novel_chapter_service,
+)
 from aperag.service.novel_knowledge_candidate_query_service import (
     AliasCandidateItem,
     CandidateQueryResult,
@@ -110,6 +114,31 @@ class NovelProjectUpdate(BaseModel):
         return self
 
 
+class NovelChapterItem(BaseModel):
+    id: str
+    project_id: str
+    volume_id: Optional[str] = None
+    chapter_number: int
+    title: str
+    summary: Optional[str] = None
+    status: str
+    current_revision_id: Optional[str] = None
+    word_count: int
+    sort_order: int
+    gmt_created: datetime
+    gmt_updated: datetime
+
+
+class NovelChapterListResult(BaseModel):
+    items: list[NovelChapterItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
@@ -118,6 +147,11 @@ def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
 def get_novel_project_service() -> NovelProjectService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_project_service
+
+
+def get_novel_chapter_service() -> NovelChapterService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return novel_chapter_service
 
 
 def _project_status_value(project) -> str:
@@ -142,6 +176,23 @@ def _project_settings(project) -> dict[str, Any]:
     """Normalize historical NULL / non-object settings to an empty object."""
     settings = project.settings
     return dict(settings) if isinstance(settings, dict) else {}
+
+
+def _chapter_item(chapter) -> NovelChapterItem:
+    return NovelChapterItem(
+        id=chapter.id,
+        project_id=chapter.project_id,
+        volume_id=chapter.volume_id,
+        chapter_number=chapter.chapter_number,
+        title=chapter.title,
+        summary=chapter.summary,
+        status=_enum_value(chapter.status),
+        current_revision_id=chapter.current_revision_id,
+        word_count=chapter.word_count,
+        sort_order=chapter.sort_order,
+        gmt_created=chapter.gmt_created,
+        gmt_updated=chapter.gmt_updated,
+    )
 
 
 @router.post(
@@ -252,6 +303,40 @@ async def delete_novel_project_view(
     service: NovelProjectService = Depends(get_novel_project_service),
 ) -> None:
     await service.delete_project(project_id, str(user.id))
+
+
+@router.get(
+    "/novel/projects/{project_id}/chapters",
+    tags=["novel"],
+    summary="List novel chapters",
+)
+async def list_novel_chapters_view(
+    request: Request,
+    project_id: str,
+    volume_id: Optional[str] = Query(None, description="Only chapters in this volume"),
+    status: Optional[str] = Query(None, description="DRAFT / ACTIVE / ARCHIVED"),
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelChapterService = Depends(get_novel_chapter_service),
+) -> NovelChapterListResult:
+    result = await service.list_chapters_page(
+        project_id,
+        str(user.id),
+        volume_id=volume_id,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    return NovelChapterListResult(
+        items=[_chapter_item(chapter) for chapter in result.items],
+        total=result.total,
+        page=result.page,
+        page_size=result.page_size,
+        total_pages=result.total_pages,
+        has_next=result.has_next,
+        has_prev=result.has_prev,
+    )
 
 
 @router.get(
