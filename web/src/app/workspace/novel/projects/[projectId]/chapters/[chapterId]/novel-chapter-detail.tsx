@@ -6,16 +6,26 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Textarea } from '@/components/ui/textarea';
+import type { NovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type { NovelChapterItem } from '@/lib/api/novel-projects';
 import {
   getNovelChapter,
   getNovelChapterContent,
+  saveNovelChapterContent,
 } from '@/lib/api/novel-projects';
-import { ArrowLeft, CircleAlert, LoaderCircle, RotateCw } from 'lucide-react';
+import {
+  ArrowLeft,
+  CircleAlert,
+  LoaderCircle,
+  Pencil,
+  RotateCw,
+} from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { toast } from 'sonner';
 
 type LoadStatus = 'loading' | 'success' | 'error' | 'not_found';
 
@@ -48,11 +58,28 @@ export function NovelChapterDetail({
   const [reloadKey, setReloadKey] = useState(0);
   const [contentStatus, setContentStatus] = useState<LoadStatus>('loading');
   const [content, setContent] = useState<string | null>(null);
+  const [contentRevisionId, setContentRevisionId] = useState<string | null>(
+    null,
+  );
   const [contentError, setContentError] = useState('');
   const [contentReloadKey, setContentReloadKey] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<NovelApiErrorInfo | null>(null);
 
   const errorFallback = t('chapter_detail.error.description');
   const contentErrorFallback = t('chapter_detail.content.error.description');
+
+  // A different chapter must never inherit the previous draft or body.
+  useEffect(() => {
+    setEditing(false);
+    setDraft('');
+    setSaving(false);
+    setSaveError(null);
+    setContent(null);
+    setContentRevisionId(null);
+  }, [projectId, chapterId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -97,6 +124,7 @@ export function NovelChapterDetail({
       .then((data) => {
         if (!active) return;
         setContent(data.content);
+        setContentRevisionId(data.current_revision_id);
         setContentStatus('success');
       })
       .catch((error) => {
@@ -119,6 +147,55 @@ export function NovelChapterDetail({
       controller.abort();
     };
   }, [projectId, chapterId, contentReloadKey, contentErrorFallback, t]);
+
+  const startEditing = () => {
+    setDraft(content ?? '');
+    setSaveError(null);
+    setEditing(true);
+  };
+
+  const cancelEditing = () => {
+    setEditing(false);
+    setDraft('');
+    setSaveError(null);
+  };
+
+  const reloadLatestContent = () => {
+    setEditing(false);
+    setDraft('');
+    setSaveError(null);
+    setContentReloadKey((key) => key + 1);
+    setReloadKey((key) => key + 1);
+  };
+
+  const saveDraft = async () => {
+    if (saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await saveNovelChapterContent(projectId, chapterId, {
+        content: draft,
+        // Always send the baseline captured when this edit started. Re-reading
+        // the latest revision here would defeat the optimistic concurrency
+        // check and silently overwrite another writer's work.
+        base_revision_id: contentRevisionId,
+      });
+      toast.success(t('chapter_detail.content.editor.saved'));
+      setEditing(false);
+      setDraft('');
+      setReloadKey((key) => key + 1);
+      setContentReloadKey((key) => key + 1);
+    } catch (error) {
+      setSaveError(
+        getNovelApiErrorInfo(
+          error,
+          t('chapter_detail.content.editor.error.description'),
+        ),
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const backLink = (
     <Button asChild variant="ghost" size="sm" className="w-fit">
@@ -276,13 +353,100 @@ export function NovelChapterDetail({
       </Card>
 
       <Card className="gap-3 rounded-md">
-        <CardHeader className="px-4">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
           <CardTitle className="text-sm">
             {t('chapter_detail.content.title')}
           </CardTitle>
+          {contentStatus === 'success' && !editing ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={startEditing}
+            >
+              <Pencil />
+              {t('chapter_detail.content.editor.edit')}
+            </Button>
+          ) : null}
         </CardHeader>
         <CardContent className="px-4">
-          {contentStatus === 'loading' ? (
+          {editing ? (
+            <div className="flex flex-col gap-3">
+              {saveError?.status === 409 ? (
+                <Alert variant="destructive">
+                  <CircleAlert />
+                  <AlertTitle>
+                    {t('chapter_detail.content.editor.conflict.title')}
+                  </AlertTitle>
+                  <AlertDescription className="gap-2">
+                    <p className="break-words">
+                      {t('chapter_detail.content.editor.conflict.description')}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={saving}
+                      onClick={reloadLatestContent}
+                    >
+                      <RotateCw />
+                      {t('chapter_detail.content.editor.conflict.reload')}
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+
+              {saveError && saveError.status !== 409 ? (
+                <Alert variant="destructive">
+                  <CircleAlert />
+                  <AlertTitle>
+                    {t('chapter_detail.content.editor.error.title')}
+                  </AlertTitle>
+                  <AlertDescription className="gap-2">
+                    <p className="break-words">
+                      {saveError.status === 401
+                        ? t('chapter_detail.content.editor.error.unauthorized')
+                        : saveError.message ||
+                          t('chapter_detail.content.editor.error.description')}
+                    </p>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+
+              <Textarea
+                aria-label={t('chapter_detail.content.editor.label')}
+                value={draft}
+                disabled={saving}
+                onChange={(event) => setDraft(event.target.value)}
+                className="min-h-64 font-mono text-sm"
+              />
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={saving}
+                  onClick={cancelEditing}
+                >
+                  {t('chapter_detail.content.editor.cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={saving}
+                  onClick={saveDraft}
+                >
+                  {saving ? <LoaderCircle className="animate-spin" /> : null}
+                  {saving
+                    ? t('chapter_detail.content.editor.saving')
+                    : t('chapter_detail.content.editor.save')}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {!editing && contentStatus === 'loading' ? (
             <div
               role="status"
               className="text-muted-foreground flex items-center gap-2 py-6 text-sm"
@@ -319,7 +483,7 @@ export function NovelChapterDetail({
             </Alert>
           ) : null}
 
-          {contentStatus === 'success' ? (
+          {!editing && contentStatus === 'success' ? (
             content && content.trim() ? (
               <div className="text-sm">
                 <Markdown>{content}</Markdown>

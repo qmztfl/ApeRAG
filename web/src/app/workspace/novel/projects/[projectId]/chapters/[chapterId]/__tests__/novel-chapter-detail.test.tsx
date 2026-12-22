@@ -6,6 +6,7 @@ import type { NovelChapterItem } from '@/lib/api/novel-projects';
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   getContent: vi.fn(),
+  saveContent: vi.fn(),
   format: {
     dateTime: (value: Date | string) => new Date(value).toISOString(),
   },
@@ -18,6 +19,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     ...actual,
     getNovelChapter: mocks.get,
     getNovelChapterContent: mocks.getContent,
+    saveNovelChapterContent: mocks.saveContent,
   };
 });
 
@@ -56,6 +58,7 @@ describe('NovelChapterDetail', () => {
       current_revision_id: null,
       content: null,
     });
+    mocks.saveContent.mockReset();
   });
 
   it('shows a loading state while the chapter is fetched', () => {
@@ -349,5 +352,326 @@ describe('NovelChapterDetail', () => {
     expect(
       await screen.findByText('chapter_detail.content.error.unauthorized'),
     ).toBeInTheDocument();
+  });
+
+  it('initializes the editor with the loaded body', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+
+    expect(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+    ).toHaveValue('Original body');
+  });
+
+  it('allows editing a chapter that has no body yet', async () => {
+    mocks.get.mockResolvedValue(chapter);
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('chapter_detail.content.empty');
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+
+    expect(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+    ).toHaveValue('');
+  });
+
+  it('saves the draft with the baseline revision and refreshes the page', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+    mocks.saveContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-2',
+      revision_number: 2,
+      current_revision_id: 'cr-2',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-22T10:00:00Z',
+      document_sync_status: 'SYNCED',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+      { target: { value: 'Edited body' } },
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.saveContent).toHaveBeenCalledWith('project-1', 'chapter-1', {
+        content: 'Edited body',
+        base_revision_id: 'cr-1',
+      }),
+    );
+    // Both the metadata and the body are re-fetched after a successful save.
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(2));
+    expect(
+      screen.queryByLabelText('chapter_detail.content.editor.label'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('sends an explicit null baseline when the chapter had no revision', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.saveContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-1',
+      revision_number: 1,
+      current_revision_id: 'cr-1',
+      word_count: 1,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-22T10:00:00Z',
+      document_sync_status: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('chapter_detail.content.empty');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+      { target: { value: 'First body' } },
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.saveContent).toHaveBeenCalledWith('project-1', 'chapter-1', {
+        content: 'First body',
+        base_revision_id: null,
+      }),
+    );
+  });
+
+  it('cancelling the editor does not call the save API', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+      { target: { value: 'Discarded draft' } },
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.cancel',
+      }),
+    );
+
+    expect(mocks.saveContent).not.toHaveBeenCalled();
+    expect(
+      screen.queryByLabelText('chapter_detail.content.editor.label'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Original body')).toBeInTheDocument();
+  });
+
+  it('prevents duplicate saves while the request is pending', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+    mocks.saveContent.mockReturnValue(new Promise(() => {}));
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    await waitFor(() => expect(mocks.saveContent).toHaveBeenCalledTimes(1));
+    const pendingSave = screen.getByRole('button', {
+      name: 'chapter_detail.content.editor.saving',
+    });
+    expect(pendingSave).toBeDisabled();
+
+    fireEvent.click(pendingSave);
+
+    expect(mocks.saveContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the draft on a 409 conflict and reloads on demand', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+    mocks.saveContent.mockRejectedValue({
+      response: {
+        status: 409,
+        data: { error_code: 'NOVEL_CONCURRENT_MODIFICATION' },
+      },
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+      { target: { value: 'My unsaved draft' } },
+    );
+    const contentCalls = mocks.getContent.mock.calls.length;
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_detail.content.editor.conflict.title'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+    ).toHaveValue('My unsaved draft');
+    // No automatic re-fetch or retry while the draft is kept.
+    expect(mocks.getContent.mock.calls.length).toBe(contentCalls);
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.conflict.reload',
+      }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.getContent.mock.calls.length).toBe(contentCalls + 1),
+    );
+    expect(
+      screen.queryByLabelText('chapter_detail.content.editor.label'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows a save error and keeps the draft for non-conflict failures', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+    mocks.saveContent.mockRejectedValue({
+      response: { status: 500, data: { message: 'boom' } },
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+      { target: { value: 'Draft kept' } },
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_detail.content.editor.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('boom')).toBeInTheDocument();
+    expect(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+    ).toHaveValue('Draft kept');
+    expect(
+      screen.queryByText('chapter_detail.content.editor.conflict.title'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('leaves the editor when the route chapter changes', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Original body',
+    });
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('Original body');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-2',
+      current_revision_id: null,
+      content: 'Other body',
+    });
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+
+    expect(await screen.findByText('Other body')).toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('chapter_detail.content.editor.label'),
+    ).not.toBeInTheDocument();
   });
 });

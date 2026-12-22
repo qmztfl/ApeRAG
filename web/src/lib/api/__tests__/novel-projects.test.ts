@@ -22,6 +22,7 @@ import {
   novelChaptersPath,
   novelProjectPath,
   novelProjectsPath,
+  saveNovelChapterContent,
   updateNovelProject,
 } from '../novel-projects';
 
@@ -374,5 +375,66 @@ describe('getNovelChapterContent', () => {
     get.mockRejectedValue(error);
 
     await expect(getNovelChapterContent('np-1', 'nc-1')).rejects.toBe(error);
+  });
+});
+
+describe('saveNovelChapterContent', () => {
+  beforeEach(() => {
+    post.mockReset();
+  });
+
+  it('posts the draft with its baseline revision', async () => {
+    post.mockResolvedValue({
+      data: {
+        chapter_id: 'nc-1',
+        revision_id: 'cr-2',
+        revision_number: 2,
+        current_revision_id: 'cr-2',
+        word_count: 2,
+        content_hash: 'hash',
+        created_by: 'user-1',
+        gmt_created: '2026-12-22T10:00:00Z',
+        document_sync_status: 'SYNCED',
+      },
+    });
+
+    const result = await saveNovelChapterContent('np-1', 'nc-1', {
+      content: 'Edited',
+      base_revision_id: 'cr-1',
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/content',
+      { content: 'Edited', base_revision_id: 'cr-1' },
+      { timeout: 15000, signal: undefined },
+    );
+    expect(result.revision_number).toBe(2);
+  });
+
+  it('keeps an explicit null baseline', async () => {
+    post.mockResolvedValue({ data: { revision_id: 'cr-1' } });
+
+    await saveNovelChapterContent('np-1', 'nc-1', {
+      content: 'First',
+      base_revision_id: null,
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/content',
+      { content: 'First', base_revision_id: null },
+      { timeout: 15000, signal: undefined },
+    );
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    post.mockRejectedValue(error);
+
+    await expect(
+      saveNovelChapterContent('np-1', 'nc-1', {
+        content: 'Edited',
+        base_revision_id: null,
+      }),
+    ).rejects.toBe(error);
   });
 });

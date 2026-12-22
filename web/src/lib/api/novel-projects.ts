@@ -104,6 +104,24 @@ export interface NovelChapterContent {
   content: string | null;
 }
 
+export interface NovelChapterContentSavePayload {
+  content: string;
+  base_revision_id: string | null;
+  change_summary?: string;
+}
+
+export interface NovelChapterRevisionResult {
+  chapter_id: string;
+  revision_id: string;
+  revision_number: number;
+  current_revision_id: string | null;
+  word_count: number;
+  content_hash: string;
+  created_by: string | null;
+  gmt_created: string;
+  document_sync_status: string | null;
+}
+
 const REQUEST_TIMEOUT_MS = 15000;
 
 export const NOVEL_PROJECTS_PAGE_SIZE = 20;
@@ -250,6 +268,24 @@ export async function getNovelChapterContent(
   const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
   const response = await axios.get<NovelChapterContent>(
     `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/content`,
+    {
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
+}
+
+export async function saveNovelChapterContent(
+  projectId: string,
+  chapterId: string,
+  payload: NovelChapterContentSavePayload,
+  signal?: AbortSignal,
+): Promise<NovelChapterRevisionResult> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.post<NovelChapterRevisionResult>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/content`,
+    payload,
     {
       timeout: REQUEST_TIMEOUT_MS,
       signal,

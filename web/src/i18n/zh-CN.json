@@ -961,6 +961,24 @@
         "title": "章节正文",
         "loading": "正在加载正文…",
         "empty": "本章节尚无正文内容。",
+        "editor": {
+          "edit": "编辑正文",
+          "label": "章节正文",
+          "save": "保存",
+          "saving": "保存中…",
+          "cancel": "取消",
+          "saved": "正文已保存",
+          "error": {
+            "title": "保存正文失败",
+            "description": "请稍后重试。",
+            "unauthorized": "登录状态已失效，请重新登录。"
+          },
+          "conflict": {
+            "title": "正文已被其他修改更新",
+            "description": "在你编辑期间，本章节正文已被更新。你的草稿尚未保存，请重新加载最新正文后再修改。",
+            "reload": "重新加载最新正文（丢弃本地修改）"
+          }
+        },
         "error": {
           "title": "正文加载失败",
           "description": "请稍后重试。",

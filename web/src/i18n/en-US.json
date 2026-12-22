@@ -957,6 +957,24 @@
         "title": "Chapter content",
         "loading": "Loading content…",
         "empty": "This chapter has no content yet.",
+        "editor": {
+          "edit": "Edit content",
+          "label": "Chapter content",
+          "save": "Save",
+          "saving": "Saving…",
+          "cancel": "Cancel",
+          "saved": "Chapter content saved",
+          "error": {
+            "title": "Failed to save the content",
+            "description": "Please try again in a moment.",
+            "unauthorized": "Your session has expired. Please sign in again."
+          },
+          "conflict": {
+            "title": "The content was updated elsewhere",
+            "description": "This chapter's content changed while you were editing. Your draft has not been saved; reload the latest content before editing again.",
+            "reload": "Reload latest content (discard local changes)"
+          }
+        },
         "error": {
           "title": "Failed to load the content",
           "description": "Please try again in a moment.",
