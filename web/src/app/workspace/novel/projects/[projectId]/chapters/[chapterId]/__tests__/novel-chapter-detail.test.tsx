@@ -2304,4 +2304,299 @@ describe('NovelChapterDetail', () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByText('Body still here')).not.toBeInTheDocument();
   });
+
+  it('retries metadata and ignores the superseded attempt', async () => {
+    mocks.get
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'first metadata boom' } },
+      })
+      .mockResolvedValueOnce({
+        ...chapter,
+        title: 'Retried chapter',
+        summary: 'Retried summary.',
+      });
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(
+      await screen.findByText('chapter_detail.error.title'),
+    ).toBeInTheDocument();
+    const firstSignal = mocks.get.mock.calls[0][2] as AbortSignal;
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_detail.error.retry' }),
+    );
+
+    expect(await screen.findByText('Retried chapter')).toBeInTheDocument();
+    expect(firstSignal.aborted).toBe(true);
+    expect(screen.queryByText('first metadata boom')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.error.title'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Retried summary.')).toBeInTheDocument();
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect((mocks.get.mock.calls[1][2] as AbortSignal).aborted).toBe(false);
+  });
+
+  it('shows only the latest metadata retry state across repeated attempts', async () => {
+    let resolveThird: (value: NovelChapterItem) => void = () => {};
+    mocks.get
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'first metadata boom' } },
+      })
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'second metadata boom' } },
+      })
+      .mockReturnValueOnce(
+        new Promise<NovelChapterItem>((resolve) => {
+          resolveThird = resolve;
+        }),
+      );
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('first metadata boom');
+    const firstSignal = mocks.get.mock.calls[0][2] as AbortSignal;
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_detail.error.retry' }),
+    );
+    expect(await screen.findByText('second metadata boom')).toBeInTheDocument();
+    expect(firstSignal.aborted).toBe(true);
+    const secondSignal = mocks.get.mock.calls[1][2] as AbortSignal;
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_detail.error.retry' }),
+    );
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(3));
+    const thirdSignal = mocks.get.mock.calls[2][2] as AbortSignal;
+
+    expect(secondSignal.aborted).toBe(true);
+    expect(thirdSignal.aborted).toBe(false);
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'chapter_detail.loading',
+    );
+    expect(
+      screen.queryByRole('button', { name: 'chapter_detail.error.retry' }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveThird({ ...chapter, title: 'Final chapter' });
+    });
+
+    expect(await screen.findByText('Final chapter')).toBeInTheDocument();
+    expect(screen.queryByText('second metadata boom')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.error.title'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('retries the body while keeping the loaded metadata', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'first body boom' } },
+      })
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Fresh body',
+      });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(await screen.findByText('Opening')).toBeInTheDocument();
+    expect(
+      await screen.findByText('chapter_detail.content.error.title'),
+    ).toBeInTheDocument();
+    const firstSignal = mocks.getContent.mock.calls[0][2] as AbortSignal;
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+
+    expect(await screen.findByText('Fresh body')).toBeInTheDocument();
+    expect(firstSignal.aborted).toBe(true);
+    expect(screen.queryByText('first body boom')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.error.title'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets only the latest body retry update the content area', async () => {
+    let resolveThird: (value: {
+      chapter_id: string;
+      current_revision_id: string;
+      content: string;
+    }) => void = () => {};
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'first body boom' } },
+      })
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'second body boom' } },
+      })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveThird = resolve;
+        }),
+      );
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('first body boom');
+    const firstSignal = mocks.getContent.mock.calls[0][2] as AbortSignal;
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+    expect(await screen.findByText('second body boom')).toBeInTheDocument();
+    expect(firstSignal.aborted).toBe(true);
+    const secondSignal = mocks.getContent.mock.calls[1][2] as AbortSignal;
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(3));
+    const thirdSignal = mocks.getContent.mock.calls[2][2] as AbortSignal;
+
+    expect(secondSignal.aborted).toBe(true);
+    expect(thirdSignal.aborted).toBe(false);
+    expect(
+      screen.queryByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveThird({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Final body',
+      });
+    });
+
+    expect(await screen.findByText('Final body')).toBeInTheDocument();
+    expect(screen.queryByText('second body boom')).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+  });
+
+  it('drops a metadata retry that resolves after switching chapters', async () => {
+    let resolveRetry: (value: NovelChapterItem) => void = () => {};
+    mocks.get
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'metadata boom' } },
+      })
+      .mockReturnValueOnce(
+        new Promise<NovelChapterItem>((resolve) => {
+          resolveRetry = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(chapterB);
+    mocks.getContent.mockImplementation(
+      (_projectId: string, chapterId: string) =>
+        Promise.resolve({
+          chapter_id: chapterId,
+          current_revision_id: 'cr-9',
+          content: 'Body of B',
+        }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('metadata boom');
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_detail.error.retry' }),
+    );
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    const retrySignal = mocks.get.mock.calls[1][2] as AbortSignal;
+
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+    expect(await screen.findByText('Second chapter')).toBeInTheDocument();
+    expect(retrySignal.aborted).toBe(true);
+
+    await act(async () => {
+      resolveRetry(chapter);
+    });
+
+    expect(screen.getByText('Second chapter')).toBeInTheDocument();
+    expect(screen.queryByText('Opening')).not.toBeInTheDocument();
+    expect(screen.queryByText('metadata boom')).not.toBeInTheDocument();
+  });
+
+  it('drops a body retry that resolves after switching chapters', async () => {
+    let resolveRetry: (value: {
+      chapter_id: string;
+      current_revision_id: string;
+      content: string;
+    }) => void = () => {};
+    mocks.get.mockImplementation((_projectId: string, chapterId: string) =>
+      Promise.resolve(chapterId === 'chapter-2' ? chapterB : chapter),
+    );
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'body boom' } },
+      })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveRetry = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-2',
+        current_revision_id: 'cr-9',
+        content: 'Body of B',
+      });
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('Opening');
+    await screen.findByText('body boom');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(2));
+    const retrySignal = mocks.getContent.mock.calls[1][2] as AbortSignal;
+
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+    expect(await screen.findByText('Body of B')).toBeInTheDocument();
+    expect(retrySignal.aborted).toBe(true);
+
+    await act(async () => {
+      resolveRetry({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Late body of A',
+      });
+    });
+
+    expect(screen.queryByText('Late body of A')).not.toBeInTheDocument();
+    expect(screen.getByText('Body of B')).toBeInTheDocument();
+    expect(screen.getByText('Second chapter')).toBeInTheDocument();
+    expect(screen.queryByText('body boom')).not.toBeInTheDocument();
+  });
 });
