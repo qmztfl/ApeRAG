@@ -2045,6 +2045,447 @@ describe('NovelChapterRevisions', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('keeps the newer pair result and stats when an older request resolves late', async () => {
+    mocks.list.mockResolvedValue(
+      listResult({
+        items: [
+          revision(),
+          revision({ id: 'cr-1', revision_number: 1 }),
+          revision({ id: 'cr-0', revision_number: 0 }),
+        ],
+        total: 3,
+      }),
+    );
+    let resolveStale: (value: NovelRevisionDiff) => void = () => {};
+    const staleDiff = new Promise<NovelRevisionDiff>((resolve) => {
+      resolveStale = resolve;
+    });
+    mocks.getDiff.mockReturnValueOnce(staleDiff).mockResolvedValueOnce(
+      diffResult({
+        changed: true,
+        added_lines: 7,
+        removed_lines: 3,
+        hunks: [
+          { header: '@@ -1 +1 @@', lines: ['-previous line', '+newer only'] },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    const staleSignal = mocks.getDiff.mock.calls[0][4] as AbortSignal;
+
+    // Replace the right side while the first pair is still pending.
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('newer only')).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.stats:7,3'),
+    ).toBeInTheDocument();
+    expect(staleSignal.aborted).toBe(true);
+
+    await act(async () => {
+      resolveStale(
+        diffResult({
+          changed: true,
+          added_lines: 9,
+          removed_lines: 9,
+          hunks: [
+            { header: '@@ -5 +5 @@', lines: ['-stale line', '+stale only'] },
+          ],
+        }),
+      );
+    });
+
+    expect(screen.queryByText('stale only')).not.toBeInTheDocument();
+    expect(screen.queryByText('stale line')).not.toBeInTheDocument();
+    expect(screen.queryByText('@@ -5 +5 @@')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.stats:9,9'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.stats:7,3'),
+    ).toBeInTheDocument();
+  });
+
+  it('clears the comparison when the project changes and uses the new project id', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    let resolveOldProject: (value: NovelRevisionDiff) => void = () => {};
+    const oldProjectDiff = new Promise<NovelRevisionDiff>((resolve) => {
+      resolveOldProject = resolve;
+    });
+    mocks.getDiff
+      .mockReturnValueOnce(oldProjectDiff)
+      .mockResolvedValueOnce(diffResult());
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    expect(
+      await screen.findByText('chapter_revisions.compare.loading'),
+    ).toBeInTheDocument();
+
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-2"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.compare.title'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole('button', {
+        name: 'chapter_revisions.compare.left',
+      }),
+    ).not.toBeInTheDocument();
+    // The stale project request never starts another one.
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveOldProject(
+        diffResult({
+          changed: true,
+          added_lines: 1,
+          hunks: [
+            {
+              header: '@@ -1 +1 @@',
+              lines: ['-old project', '+old project diff'],
+            },
+          ],
+        }),
+      );
+    });
+
+    expect(screen.queryByText('old project diff')).not.toBeInTheDocument();
+
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.identical'),
+    ).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenLastCalledWith(
+      'project-2',
+      'chapter-1',
+      'cr-2',
+      'cr-1',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('drops a pending chapter diff and requests with the new chapter ids', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    let resolveChapterOne: (value: NovelRevisionDiff) => void = () => {};
+    const chapterOneDiff = new Promise<NovelRevisionDiff>((resolve) => {
+      resolveChapterOne = resolve;
+    });
+    mocks.getDiff.mockReturnValueOnce(chapterOneDiff).mockResolvedValueOnce(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        hunks: [
+          {
+            header: '@@ -1 +1 @@',
+            lines: ['-chapter two old', '+chapter two new'],
+          },
+        ],
+      }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    expect(
+      await screen.findByText('chapter_revisions.compare.loading'),
+    ).toBeInTheDocument();
+
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-2"
+        currentRevisionId="cr-2"
+      />,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.compare.title'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('chapter two new')).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-2',
+      'cr-2',
+      'cr-1',
+      expect.any(AbortSignal),
+    );
+
+    await act(async () => {
+      resolveChapterOne(
+        diffResult({
+          changed: true,
+          added_lines: 1,
+          hunks: [
+            {
+              header: '@@ -7 +7 @@',
+              lines: ['-chapter one old', '+chapter one leak'],
+            },
+          ],
+        }),
+      );
+    });
+
+    expect(screen.queryByText('chapter one leak')).not.toBeInTheDocument();
+    expect(screen.getByText('chapter two new')).toBeInTheDocument();
+  });
+
+  it('clears a pending comparison and allows a fresh pair afterwards', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    let resolvePending: (value: NovelRevisionDiff) => void = () => {};
+    const pendingDiff = new Promise<NovelRevisionDiff>((resolve) => {
+      resolvePending = resolve;
+    });
+    mocks.getDiff.mockReturnValueOnce(pendingDiff).mockResolvedValueOnce(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        hunks: [{ header: '@@ -1 +1 @@', lines: ['-retry old', '+retry new'] }],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    const pendingSignal = mocks.getDiff.mock.calls[0][4] as AbortSignal;
+    expect(
+      await screen.findByText('chapter_revisions.compare.loading'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.clear',
+      })[0],
+    );
+
+    expect(pendingSignal.aborted).toBe(true);
+    expect(
+      screen.getByText('chapter_revisions.compare.hint'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.loading'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.error.title'),
+    ).not.toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePending(
+        diffResult({
+          changed: true,
+          added_lines: 5,
+          hunks: [
+            { header: '@@ -1 +1 @@', lines: ['-late old', '+late result'] },
+          ],
+        }),
+      );
+    });
+
+    expect(screen.queryByText('late result')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.stats:5,0'),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('retry new')).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers from a failed pair when a new pair succeeds', async () => {
+    mocks.list.mockResolvedValue(
+      listResult({
+        items: [
+          revision(),
+          revision({ id: 'cr-1', revision_number: 1 }),
+          revision({ id: 'cr-0', revision_number: 0 }),
+        ],
+        total: 3,
+      }),
+    );
+    mocks.getDiff
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'boom' } },
+      })
+      .mockResolvedValueOnce(
+        diffResult({
+          changed: true,
+          added_lines: 2,
+          removed_lines: 0,
+          hunks: [
+            { header: '@@ -3 +3 @@', lines: ['-broken old', '+recovered new'] },
+          ],
+        }),
+      );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('boom')).toBeInTheDocument();
+
+    // Pick a different revision so a new pair is requested.
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('recovered new')).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.error.title'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('boom')).not.toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.stats:2,0'),
+    ).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(2);
+    expect(mocks.getDiff).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-2',
+      'cr-0',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('cancels and ignores a pending diff when the component unmounts', async () => {
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    mocks.list.mockResolvedValue(listResult());
+    let resolvePending: (value: NovelRevisionDiff) => void = () => {};
+    const pendingDiff = new Promise<NovelRevisionDiff>((resolve) => {
+      resolvePending = resolve;
+    });
+    mocks.getDiff.mockReturnValue(pendingDiff);
+
+    try {
+      const { unmount } = render(
+        <NovelChapterRevisions
+          projectId="project-1"
+          chapterId="chapter-1"
+          currentRevisionId="cr-2"
+        />,
+      );
+      await selectBothRevisionsForCompare();
+      const pendingSignal = mocks.getDiff.mock.calls[0][4] as AbortSignal;
+      expect(
+        await screen.findByText('chapter_revisions.compare.loading'),
+      ).toBeInTheDocument();
+
+      unmount();
+
+      expect(pendingSignal.aborted).toBe(true);
+
+      await act(async () => {
+        resolvePending(
+          diffResult({
+            changed: true,
+            added_lines: 1,
+            hunks: [
+              {
+                header: '@@ -1 +1 @@',
+                lines: ['-unmounted old', '+unmounted new'],
+              },
+            ],
+          }),
+        );
+      });
+
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(screen.queryByText('unmounted new')).not.toBeInTheDocument();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it('offers restore only for non-current revisions', async () => {
     mocks.list.mockResolvedValue(listResult());
 
