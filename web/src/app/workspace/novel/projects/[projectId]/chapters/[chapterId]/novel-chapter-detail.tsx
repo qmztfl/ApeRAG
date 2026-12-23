@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { NovelChapterRevisions } from './novel-chapter-revisions';
 
@@ -69,12 +69,21 @@ export function NovelChapterDetail({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<NovelApiErrorInfo | null>(null);
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const saveControllerRef = useRef<AbortController | null>(null);
+
+  // A save that outlives the current route must never touch the next chapter.
+  useEffect(() => {
+    return () => {
+      saveControllerRef.current?.abort();
+    };
+  }, []);
 
   const errorFallback = t('chapter_detail.error.description');
   const contentErrorFallback = t('chapter_detail.content.error.description');
 
   // A different chapter must never inherit the previous draft or body.
   useEffect(() => {
+    saveControllerRef.current?.abort();
     setEditing(false);
     setDraft('');
     setSaving(false);
@@ -172,16 +181,25 @@ export function NovelChapterDetail({
 
   const saveDraft = async () => {
     if (saving) return;
+    const controller = new AbortController();
+    saveControllerRef.current = controller;
     setSaving(true);
     setSaveError(null);
     try {
-      await saveNovelChapterContent(projectId, chapterId, {
-        content: draft,
-        // Always send the baseline captured when this edit started. Re-reading
-        // the latest revision here would defeat the optimistic concurrency
-        // check and silently overwrite another writer's work.
-        base_revision_id: contentRevisionId,
-      });
+      await saveNovelChapterContent(
+        projectId,
+        chapterId,
+        {
+          content: draft,
+          // Always send the baseline captured when this edit started. Re-reading
+          // the latest revision here would defeat the optimistic concurrency
+          // check and silently overwrite another writer's work.
+          base_revision_id: contentRevisionId,
+        },
+        controller.signal,
+      );
+      // Ignore a save that finished after switching project/chapter or unmount.
+      if (controller.signal.aborted) return;
       toast.success(t('chapter_detail.content.editor.saved'));
       setEditing(false);
       setDraft('');
@@ -190,6 +208,7 @@ export function NovelChapterDetail({
       // Remount the history at page 1 so the new revision shows up first.
       setHistoryRefreshKey((key) => key + 1);
     } catch (error) {
+      if (controller.signal.aborted) return;
       setSaveError(
         getNovelApiErrorInfo(
           error,
@@ -197,7 +216,14 @@ export function NovelChapterDetail({
         ),
       );
     } finally {
-      setSaving(false);
+      if (saveControllerRef.current === controller) {
+        saveControllerRef.current = null;
+      }
+      // An aborted save belongs to a previous route; never re-enable saving of
+      // the chapter that replaced it.
+      if (!controller.signal.aborted) {
+        setSaving(false);
+      }
     }
   };
 
