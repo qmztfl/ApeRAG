@@ -250,8 +250,10 @@
       "right": "右侧版本",
       "clear": "清除该版本",
       "hint": "请选择两个不同的历史版本进行对比。",
-      "loading": "正在加载对比正文…",
+      "loading": "正在加载版本差异…",
       "identical": "两个版本的正文相同。",
+      "empty": "暂无可展示的差异内容。",
+      "stats": "新增 {added} 行 / 删除 {removed} 行",
       "reset": "翻页后已重置所选的对比版本，请重新选择。",
       "legend": {
         "removed": "删除内容",
@@ -259,7 +261,7 @@
         "same": "未变化内容"
       },
       "error": {
-        "title": "加载对比正文失败",
+        "title": "加载版本差异失败",
         "description": "请稍后重试。",
         "retry": "重试",
         "unauthorized": "登录状态已失效，请重新登录。",

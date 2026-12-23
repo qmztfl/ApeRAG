@@ -1014,8 +1014,10 @@
         "right": "Right revision",
         "clear": "Clear this revision",
         "hint": "Select two different historical revisions to compare.",
-        "loading": "Loading the compared content…",
+        "loading": "Loading the revision differences…",
         "identical": "Both revisions have the same content.",
+        "empty": "No differences to display.",
+        "stats": "Added {added} lines / removed {removed} lines",
         "reset": "Changing the page cleared the compared revisions; please select them again.",
         "legend": {
           "removed": "Removed content",
@@ -1023,7 +1025,7 @@
           "same": "Unchanged content"
         },
         "error": {
-          "title": "Failed to load the compared content",
+          "title": "Failed to load the revision differences",
           "description": "Please try again in a moment.",
           "retry": "Retry",
           "unauthorized": "Your session has expired. Please sign in again.",

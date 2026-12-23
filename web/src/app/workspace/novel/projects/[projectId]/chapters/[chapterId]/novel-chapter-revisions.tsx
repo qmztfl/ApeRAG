@@ -15,16 +15,18 @@ import {
 } from '@/components/ui/dialog';
 import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type {
+  NovelRevisionDiff,
   NovelRevisionItem,
   NovelRevisionListResult,
 } from '@/lib/api/novel-projects';
 import {
   NOVEL_REVISIONS_PAGE_SIZE,
   getNovelChapterRevisionContent,
+  getNovelChapterRevisionDiff,
   listNovelChapterRevisions,
   restoreNovelChapterRevision,
 } from '@/lib/api/novel-projects';
-import { buildDiffRows } from '@/lib/text-diff';
+import { buildDiffHunkRows } from '@/lib/text-diff';
 import {
   ArrowLeftRight,
   CircleAlert,
@@ -85,8 +87,9 @@ export function NovelChapterRevisions({
   const [compareOpen, setCompareOpen] = useState(false);
   const [leftId, setLeftId] = useState<string | null>(null);
   const [rightId, setRightId] = useState<string | null>(null);
-  const [leftContent, setLeftContent] = useState('');
-  const [rightContent, setRightContent] = useState('');
+  const [compareDiff, setCompareDiff] = useState<NovelRevisionDiff | null>(
+    null,
+  );
   const [compareStatus, setCompareStatus] = useState<ViewerStatus>('loading');
   const [compareError, setCompareError] = useState('');
   const [compareReloadKey, setCompareReloadKey] = useState(0);
@@ -227,8 +230,7 @@ export function NovelChapterRevisions({
     setCompareOpen(false);
     setLeftId(null);
     setRightId(null);
-    setLeftContent('');
-    setRightContent('');
+    setCompareDiff(null);
     setCompareError('');
     setSelectionNotice(false);
     setRestoreTarget(null);
@@ -238,8 +240,7 @@ export function NovelChapterRevisions({
 
   useEffect(() => {
     if (!leftId || !rightId) {
-      setLeftContent('');
-      setRightContent('');
+      setCompareDiff(null);
       setCompareError('');
       return;
     }
@@ -247,28 +248,21 @@ export function NovelChapterRevisions({
     const controller = new AbortController();
     let active = true;
 
-    setLeftContent('');
-    setRightContent('');
+    // Drop the previous pair's diff so a replaced selection can never show a
+    // stale result while the new request is in flight.
+    setCompareDiff(null);
     setCompareError('');
     setCompareStatus('loading');
-    Promise.all([
-      getNovelChapterRevisionContent(
-        projectId,
-        chapterId,
-        leftId,
-        controller.signal,
-      ),
-      getNovelChapterRevisionContent(
-        projectId,
-        chapterId,
-        rightId,
-        controller.signal,
-      ),
-    ])
-      .then(([leftData, rightData]) => {
+    getNovelChapterRevisionDiff(
+      projectId,
+      chapterId,
+      leftId,
+      rightId,
+      controller.signal,
+    )
+      .then((data) => {
         if (!active) return;
-        setLeftContent(leftData.content ?? '');
-        setRightContent(rightData.content ?? '');
+        setCompareDiff(data);
         setCompareStatus('success');
       })
       .catch((error) => {
@@ -307,8 +301,7 @@ export function NovelChapterRevisions({
   const exitCompare = () => {
     setCompareOpen(false);
     clearSelection();
-    setLeftContent('');
-    setRightContent('');
+    setCompareDiff(null);
     setCompareError('');
     setSelectionNotice(false);
   };
@@ -689,10 +682,9 @@ export function NovelChapterRevisions({
   };
 
   const renderCompare = () => {
-    const rows =
-      leftId && rightId ? buildDiffRows(leftContent, rightContent) : [];
-    const identical =
-      Boolean(leftId && rightId) && leftContent === rightContent;
+    const hunks = compareDiff ? buildDiffHunkRows(compareDiff.hunks) : [];
+    const identical = compareDiff !== null && !compareDiff.changed;
+    const hasRows = hunks.some((hunk) => hunk.rows.length > 0);
 
     return (
       <div className="mb-4 flex flex-col gap-3 rounded-md border p-3">
@@ -768,6 +760,10 @@ export function NovelChapterRevisions({
           <p className="text-muted-foreground text-sm">
             {t('chapter_revisions.compare.identical')}
           </p>
+        ) : !hasRows ? (
+          <p className="text-muted-foreground text-sm">
+            {t('chapter_revisions.compare.empty')}
+          </p>
         ) : (
           <>
             <div className="text-muted-foreground flex flex-wrap items-center gap-3 text-xs">
@@ -792,53 +788,76 @@ export function NovelChapterRevisions({
                 />
                 {t('chapter_revisions.compare.legend.same')}
               </span>
+              <span>
+                {t('chapter_revisions.compare.stats', {
+                  added: String(compareDiff?.added_lines ?? 0),
+                  removed: String(compareDiff?.removed_lines ?? 0),
+                })}
+              </span>
             </div>
 
             <div className="max-h-[32rem] overflow-auto rounded-md border">
-              <div className="grid grid-cols-1 text-sm sm:grid-cols-2">
-                {rows.map((row, index) => (
-                  <Fragment key={index}>
-                    <div
-                      className={`border-b px-2 py-1 break-words whitespace-pre-wrap ${
-                        row.type === 'removed' || row.type === 'changed'
-                          ? 'bg-red-500/10'
-                          : ''
-                      }`}
-                    >
-                      {row.left !== null ? (
-                        <>
-                          {row.type === 'same' ? null : (
-                            <span className="sr-only">
-                              {t('chapter_revisions.compare.legend.removed')}
-                              :{' '}
-                            </span>
-                          )}
-                          {row.left}
-                        </>
-                      ) : null}
+              {hunks.map((hunk, hunkIndex) =>
+                hunk.rows.length === 0 ? null : (
+                  <div
+                    key={`${hunkIndex}-${hunk.header}`}
+                    className="border-b last:border-b-0"
+                  >
+                    <div className="text-muted-foreground bg-muted/40 px-2 py-1 font-mono text-xs">
+                      {hunk.header}
                     </div>
-                    <div
-                      className={`border-b px-2 py-1 break-words whitespace-pre-wrap sm:border-l ${
-                        row.type === 'added' || row.type === 'changed'
-                          ? 'bg-green-500/10'
-                          : ''
-                      }`}
-                    >
-                      {row.right !== null ? (
-                        <>
-                          {row.type === 'added' || row.type === 'changed' ? (
-                            <span className="sr-only">
-                              {t('chapter_revisions.compare.legend.added')}
-                              :{' '}
-                            </span>
-                          ) : null}
-                          {row.right}
-                        </>
-                      ) : null}
+                    <div className="grid grid-cols-1 text-sm sm:grid-cols-2">
+                      {hunk.rows.map((row, index) => (
+                        <Fragment key={index}>
+                          <div
+                            className={`border-b px-2 py-1 break-words whitespace-pre-wrap ${
+                              row.type === 'removed' || row.type === 'changed'
+                                ? 'bg-red-500/10'
+                                : ''
+                            }`}
+                          >
+                            {row.left !== null ? (
+                              <>
+                                {row.type === 'same' ? null : (
+                                  <span className="sr-only">
+                                    {t(
+                                      'chapter_revisions.compare.legend.removed',
+                                    )}
+                                    :{' '}
+                                  </span>
+                                )}
+                                {row.left}
+                              </>
+                            ) : null}
+                          </div>
+                          <div
+                            className={`border-b px-2 py-1 break-words whitespace-pre-wrap sm:border-l ${
+                              row.type === 'added' || row.type === 'changed'
+                                ? 'bg-green-500/10'
+                                : ''
+                            }`}
+                          >
+                            {row.right !== null ? (
+                              <>
+                                {row.type === 'added' ||
+                                row.type === 'changed' ? (
+                                  <span className="sr-only">
+                                    {t(
+                                      'chapter_revisions.compare.legend.added',
+                                    )}
+                                    :{' '}
+                                  </span>
+                                ) : null}
+                                {row.right}
+                              </>
+                            ) : null}
+                          </div>
+                        </Fragment>
+                      ))}
                     </div>
-                  </Fragment>
-                ))}
-              </div>
+                  </div>
+                ),
+              )}
             </div>
           </>
         )}

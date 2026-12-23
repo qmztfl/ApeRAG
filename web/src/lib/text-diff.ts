@@ -167,3 +167,65 @@ export function buildDiffRows(oldText: string, newText: string): DiffRow[] {
 
   return rows;
 }
+
+/** One backend unified-diff hunk; `lines` keep their unified-diff prefixes. */
+export interface DiffHunk {
+  header: string;
+  lines: string[];
+}
+
+export interface DiffHunkRows {
+  header: string;
+  rows: DiffRow[];
+}
+
+/**
+ * Map the hunks returned by the backend revision diff API to side-by-side rows.
+ *
+ * This only re-groups lines the server already classified; the difference
+ * itself is never recomputed in the browser.
+ */
+export function buildDiffHunkRows(hunks: DiffHunk[]): DiffHunkRows[] {
+  return hunks.map((hunk) => {
+    const rows: DiffRow[] = [];
+    let pendingRemoved: string[] = [];
+
+    const flushRemoved = () => {
+      for (const text of pendingRemoved) {
+        rows.push({ left: text, right: null, type: 'removed' });
+      }
+      pendingRemoved = [];
+    };
+
+    for (const line of hunk.lines) {
+      const prefix = line.charAt(0);
+      const text = line.slice(1);
+
+      if (prefix === '-') {
+        pendingRemoved.push(text);
+        continue;
+      }
+      if (prefix === '+') {
+        if (pendingRemoved.length > 0) {
+          rows.push({
+            left: pendingRemoved.shift() ?? null,
+            right: text,
+            type: 'changed',
+          });
+        } else {
+          rows.push({ left: null, right: text, type: 'added' });
+        }
+        continue;
+      }
+      if (prefix !== ' ') {
+        // "\\ No newline at end of file" and similar markers carry no content.
+        continue;
+      }
+      flushRemoved();
+      rows.push({ left: text, right: text, type: 'same' });
+    }
+    flushRemoved();
+
+    return { header: hunk.header, rows };
+  });
+}

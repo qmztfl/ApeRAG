@@ -14,6 +14,7 @@ import {
   getNovelChapter,
   getNovelChapterContent,
   getNovelChapterRevisionContent,
+  getNovelChapterRevisionDiff,
   getNovelProject,
   listNovelChapterRevisions,
   listNovelChapters,
@@ -549,6 +550,95 @@ describe('getNovelChapterRevisionContent', () => {
 
     await expect(
       getNovelChapterRevisionContent('np-1', 'nc-1', 'cr-1'),
+    ).rejects.toBe(error);
+  });
+});
+
+describe('getNovelChapterRevisionDiff', () => {
+  beforeEach(() => {
+    get.mockReset();
+  });
+
+  it('requests the diff of both revisions with encoded chapter ids', async () => {
+    const signal = new AbortController().signal;
+    get.mockResolvedValue({
+      data: {
+        old_label: 'revision:1',
+        new_label: 'revision:2',
+        unified_diff: '@@ -1 +1 @@\n-old line\n+new line',
+        added_lines: 1,
+        removed_lines: 1,
+        changed: true,
+        hunks: [
+          {
+            header: '@@ -1 +1 @@',
+            lines: ['-old line', '+new line'],
+          },
+        ],
+      },
+    });
+
+    const result = await getNovelChapterRevisionDiff(
+      'np-1',
+      'nc/1',
+      'cr-1',
+      'cr-2',
+      signal,
+    );
+
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc%2F1/revisions/diff',
+      {
+        params: { from_revision_id: 'cr-1', to_revision_id: 'cr-2' },
+        timeout: 15000,
+        signal,
+      },
+    );
+    expect(result.changed).toBe(true);
+    expect(result.added_lines).toBe(1);
+    expect(result.removed_lines).toBe(1);
+    expect(result.hunks[0].header).toBe('@@ -1 +1 @@');
+    expect(result.hunks[0].lines).toEqual(['-old line', '+new line']);
+  });
+
+  it('supports requests without an abort signal', async () => {
+    get.mockResolvedValue({
+      data: {
+        old_label: 'revision:1',
+        new_label: 'revision:2',
+        unified_diff: '',
+        added_lines: 0,
+        removed_lines: 0,
+        changed: false,
+        hunks: [],
+      },
+    });
+
+    const result = await getNovelChapterRevisionDiff(
+      'np-1',
+      'nc-1',
+      'cr-1',
+      'cr-2',
+    );
+
+    expect(get).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/revisions/diff',
+      {
+        params: { from_revision_id: 'cr-1', to_revision_id: 'cr-2' },
+        timeout: 15000,
+        signal: undefined,
+      },
+    );
+    expect(result.changed).toBe(false);
+    expect(result.hunks).toEqual([]);
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    get.mockRejectedValue(error);
+
+    await expect(
+      getNovelChapterRevisionDiff('np-1', 'nc-1', 'cr-1', 'cr-2'),
     ).rejects.toBe(error);
   });
 });

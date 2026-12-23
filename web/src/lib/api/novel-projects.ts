@@ -165,6 +165,26 @@ export interface NovelChapterRevisionRestorePayload {
   change_summary?: string;
 }
 
+/**
+ * One unified-diff hunk as returned by the backend diff endpoint. `lines` keep
+ * the unified-diff prefixes (`" "`, `"-"`, `"+"`); the UI only maps them to
+ * rows and never re-computes the difference.
+ */
+export interface NovelRevisionDiffHunk {
+  header: string;
+  lines: string[];
+}
+
+export interface NovelRevisionDiff {
+  old_label: string;
+  new_label: string;
+  unified_diff: string;
+  added_lines: number;
+  removed_lines: number;
+  changed: boolean;
+  hunks: NovelRevisionDiffHunk[];
+}
+
 export const NOVEL_REVISIONS_PAGE_SIZE = 20;
 
 const REQUEST_TIMEOUT_MS = 15000;
@@ -367,6 +387,28 @@ export async function getNovelChapterRevisionContent(
   const response = await axios.get<NovelRevisionContent>(
     `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions/${encodeURIComponent(revisionId)}/content`,
     {
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
+}
+
+export async function getNovelChapterRevisionDiff(
+  projectId: string,
+  chapterId: string,
+  fromRevisionId: string,
+  toRevisionId: string,
+  signal?: AbortSignal,
+): Promise<NovelRevisionDiff> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.get<NovelRevisionDiff>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions/diff`,
+    {
+      params: {
+        from_revision_id: fromRevisionId,
+        to_revision_id: toRevisionId,
+      },
       timeout: REQUEST_TIMEOUT_MS,
       signal,
     },
