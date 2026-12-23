@@ -9,6 +9,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
+  NovelChapterRevisionResult,
   NovelRevisionDiff,
   NovelRevisionItem,
   NovelRevisionListResult,
@@ -134,6 +135,38 @@ async function selectBothRevisionsForCompare() {
 
 function hunkBlock(header: string): HTMLElement {
   return screen.getByText(header).parentElement as HTMLElement;
+}
+
+function restoreResult(
+  overrides: Partial<NovelChapterRevisionResult> = {},
+): NovelChapterRevisionResult {
+  return {
+    chapter_id: 'chapter-1',
+    revision_id: 'cr-3',
+    revision_number: 3,
+    current_revision_id: 'cr-3',
+    word_count: 2,
+    content_hash: 'hash',
+    created_by: 'user-1',
+    gmt_created: '2026-12-23T10:00:00Z',
+    document_sync_status: null,
+    ...overrides,
+  };
+}
+
+/** Open the restore dialog for the first restorable revision and confirm it. */
+async function confirmRestore() {
+  await screen.findByText('chapter_revisions.revision:2');
+  fireEvent.click(
+    screen.getAllByRole('button', {
+      name: 'chapter_revisions.restore.button',
+    })[0],
+  );
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'chapter_revisions.restore.confirm',
+    }),
+  );
 }
 
 describe('NovelChapterRevisions', () => {
@@ -2609,6 +2642,8 @@ describe('NovelChapterRevisions', () => {
         'project-1',
         'chapter-1',
         'cr-1',
+        {},
+        expect.any(AbortSignal),
       ),
     );
     await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
@@ -2754,6 +2789,339 @@ describe('NovelChapterRevisions', () => {
     expect(
       await screen.findByText('chapter_revisions.restore.error.not_found'),
     ).toBeInTheDocument();
+  });
+
+  it('ignores a pending restore that succeeds after switching chapters', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const onRestored = vi.fn();
+    let resolveRestore: (value: NovelChapterRevisionResult) => void = () => {};
+    mocks.restore.mockReturnValue(
+      new Promise<NovelChapterRevisionResult>((resolve) => {
+        resolveRestore = resolve;
+      }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+    await confirmRestore();
+    await waitFor(() => expect(mocks.restore).toHaveBeenCalledTimes(1));
+    const restoreSignal = mocks.restore.mock.calls[0][4] as AbortSignal;
+
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-2"
+        currentRevisionId={null}
+        onRestored={onRestored}
+      />,
+    );
+
+    await waitFor(() => expect(restoreSignal.aborted).toBe(true));
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.restore.title:1'),
+      ).not.toBeInTheDocument(),
+    );
+    const listCalls = mocks.list.mock.calls.length;
+
+    await act(async () => {
+      resolveRestore(restoreResult());
+    });
+
+    expect(mocks.success).not.toHaveBeenCalled();
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText('chapter_revisions.restore.title:1'),
+    ).not.toBeInTheDocument();
+    expect(mocks.list).toHaveBeenCalledTimes(listCalls);
+    for (const button of screen.getAllByRole('button', {
+      name: 'chapter_revisions.restore.button',
+    })) {
+      expect(button).not.toBeDisabled();
+    }
+  });
+
+  it('ignores a stale restore after switching projects with the same chapter id', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const onRestored = vi.fn();
+    let resolveRestore: (value: NovelChapterRevisionResult) => void = () => {};
+    mocks.restore.mockReturnValue(
+      new Promise<NovelChapterRevisionResult>((resolve) => {
+        resolveRestore = resolve;
+      }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+    await confirmRestore();
+    await waitFor(() => expect(mocks.restore).toHaveBeenCalledTimes(1));
+    const restoreSignal = mocks.restore.mock.calls[0][4] as AbortSignal;
+
+    // Same chapterId, different project: the chapter id alone must not decide
+    // whether the response is still valid.
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-2"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+
+    await waitFor(() => expect(restoreSignal.aborted).toBe(true));
+    const listCalls = mocks.list.mock.calls.length;
+
+    await act(async () => {
+      resolveRestore(restoreResult());
+    });
+
+    expect(mocks.success).not.toHaveBeenCalled();
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(mocks.list).toHaveBeenCalledTimes(listCalls);
+    for (const button of screen.getAllByRole('button', {
+      name: 'chapter_revisions.restore.button',
+    })) {
+      expect(button).not.toBeDisabled();
+    }
+  });
+
+  it('never surfaces a stale restore error on the next chapter', async () => {
+    const cases = [
+      {
+        status: 500,
+        data: { message: 'restore exploded' },
+        texts: [
+          'restore exploded',
+          'chapter_revisions.restore.error.description',
+        ],
+      },
+      {
+        status: 409,
+        data: { error_code: 'NOVEL_CONCURRENT_MODIFICATION' },
+        texts: ['chapter_revisions.restore.error.conflict'],
+      },
+      {
+        status: 401,
+        data: { detail: 'Unauthorized' },
+        texts: ['chapter_revisions.restore.error.unauthorized'],
+      },
+      {
+        status: 404,
+        data: { error_code: 'NOVEL_REVISION_NOT_FOUND' },
+        texts: ['chapter_revisions.restore.error.not_found'],
+      },
+    ];
+
+    for (const testCase of cases) {
+      mocks.list.mockResolvedValue(listResult());
+      let rejectRestore: (reason?: unknown) => void = () => {};
+      mocks.restore.mockReset();
+      mocks.restore.mockReturnValue(
+        new Promise<NovelChapterRevisionResult>((_resolve, reject) => {
+          rejectRestore = reject;
+        }),
+      );
+      const onRestored = vi.fn();
+
+      const { rerender, unmount } = render(
+        <NovelChapterRevisions
+          projectId="project-1"
+          chapterId="chapter-1"
+          currentRevisionId="cr-2"
+          onRestored={onRestored}
+        />,
+      );
+      await confirmRestore();
+      const restoreSignal = mocks.restore.mock.calls[0][4] as AbortSignal;
+
+      rerender(
+        <NovelChapterRevisions
+          projectId="project-1"
+          chapterId="chapter-2"
+          currentRevisionId={null}
+          onRestored={onRestored}
+        />,
+      );
+      await waitFor(() => expect(restoreSignal.aborted).toBe(true));
+
+      await act(async () => {
+        rejectRestore({
+          response: { status: testCase.status, data: testCase.data },
+        });
+      });
+
+      for (const text of testCase.texts) {
+        expect(screen.queryByText(text)).not.toBeInTheDocument();
+      }
+      expect(mocks.success).not.toHaveBeenCalled();
+      expect(onRestored).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  it('cancels a pending restore on unmount and ignores its late outcome', async () => {
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const onRestored = vi.fn();
+
+    try {
+      // Late success.
+      let resolveRestore: (
+        value: NovelChapterRevisionResult,
+      ) => void = () => {};
+      mocks.list.mockResolvedValue(listResult());
+      mocks.restore.mockReset();
+      mocks.restore.mockReturnValue(
+        new Promise<NovelChapterRevisionResult>((resolve) => {
+          resolveRestore = resolve;
+        }),
+      );
+      const first = render(
+        <NovelChapterRevisions
+          projectId="project-1"
+          chapterId="chapter-1"
+          currentRevisionId="cr-2"
+          onRestored={onRestored}
+        />,
+      );
+      await confirmRestore();
+      const successSignal = mocks.restore.mock.calls[0][4] as AbortSignal;
+      first.unmount();
+      expect(successSignal.aborted).toBe(true);
+
+      await act(async () => {
+        resolveRestore(restoreResult());
+      });
+
+      expect(mocks.success).not.toHaveBeenCalled();
+      expect(onRestored).not.toHaveBeenCalled();
+
+      // Late failure.
+      let rejectRestore: (reason?: unknown) => void = () => {};
+      mocks.restore.mockReset();
+      mocks.restore.mockReturnValue(
+        new Promise<NovelChapterRevisionResult>((_resolve, reject) => {
+          rejectRestore = reject;
+        }),
+      );
+      const second = render(
+        <NovelChapterRevisions
+          projectId="project-1"
+          chapterId="chapter-1"
+          currentRevisionId="cr-2"
+          onRestored={onRestored}
+        />,
+      );
+      await confirmRestore();
+      const failureSignal = mocks.restore.mock.calls[0][4] as AbortSignal;
+      second.unmount();
+      expect(failureSignal.aborted).toBe(true);
+
+      await act(async () => {
+        rejectRestore({
+          response: {
+            status: 409,
+            data: { error_code: 'NOVEL_CONCURRENT_MODIFICATION' },
+          },
+        });
+      });
+
+      expect(mocks.success).not.toHaveBeenCalled();
+      expect(onRestored).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it('shows a generic restore error and allows retrying', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const onRestored = vi.fn();
+    mocks.restore
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'restore exploded' } },
+      })
+      .mockResolvedValueOnce(restoreResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+    await confirmRestore();
+
+    expect(await screen.findByText('restore exploded')).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.restore.title:1'),
+    ).toBeInTheDocument();
+    expect(onRestored).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+
+    await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+    expect(mocks.success).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('restore exploded')).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.restore.title:1'),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it('sends a single restore request and notifies once when triggered twice', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const onRestored = vi.fn();
+    let resolveRestore: (value: NovelChapterRevisionResult) => void = () => {};
+    mocks.restore.mockReturnValue(
+      new Promise<NovelChapterRevisionResult>((resolve) => {
+        resolveRestore = resolve;
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+    await confirmRestore();
+
+    const confirm = await screen.findByRole('button', {
+      name: 'chapter_revisions.restore.restoring',
+    });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    expect(mocks.restore).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveRestore(restoreResult());
+    });
+
+    await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+    expect(mocks.success).toHaveBeenCalledTimes(1);
+    expect(mocks.restore).toHaveBeenCalledTimes(1);
   });
 
   it('closes an open restore dialog when the chapter changes', async () => {

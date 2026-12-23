@@ -99,7 +99,6 @@ export function NovelChapterRevisions({
   );
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState('');
-  const chapterRef = useRef(chapterId);
   const selectionRef = useRef<{ left: string | null; right: string | null }>({
     left: null,
     right: null,
@@ -107,10 +106,21 @@ export function NovelChapterRevisions({
   // Chapter (and project) the current comparison selection belongs to, so a
   // chapter switch never triggers a diff request with stale revision ids.
   const selectionScopeRef = useRef<string | null>(null);
+  // Current route scope and the in-flight restore request. A restore that
+  // outlives the route must never toast, notify the parent or reset the state
+  // of the chapter/project that replaced it.
+  const routeScopeRef = useRef<string>(`${projectId}:${chapterId}`);
+  const restoreControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    chapterRef.current = chapterId;
-  }, [chapterId]);
+    routeScopeRef.current = `${projectId}:${chapterId}`;
+  }, [projectId, chapterId]);
+
+  useEffect(() => {
+    return () => {
+      restoreControllerRef.current?.abort();
+    };
+  }, []);
 
   const errorFallback = t('chapter_revisions.error.description');
   const viewErrorFallback = t('chapter_revisions.viewer.error.description');
@@ -230,6 +240,7 @@ export function NovelChapterRevisions({
   // Leave comparison mode (and drop any draft selection) when the chapter
   // changes; the body requests are aborted by their own effect cleanup.
   useEffect(() => {
+    restoreControllerRef.current?.abort();
     setCompareOpen(false);
     setLeftId(null);
     setRightId(null);
@@ -354,19 +365,33 @@ export function NovelChapterRevisions({
 
   const handleRestore = async () => {
     if (!restoreTarget || restoring) return;
-    const startedForChapter = chapterId;
+    const controller = new AbortController();
+    restoreControllerRef.current = controller;
+    const startedScope = `${projectId}:${chapterId}`;
+    const target = restoreTarget;
 
     setRestoring(true);
     setRestoreError('');
     try {
-      await restoreNovelChapterRevision(projectId, chapterId, restoreTarget.id);
-      // Ignore a response that lands after the user switched chapters.
-      if (chapterRef.current !== startedForChapter) return;
+      await restoreNovelChapterRevision(
+        projectId,
+        chapterId,
+        target.id,
+        {},
+        controller.signal,
+      );
+      // Ignore a response that lands after the user switched route (project and
+      // chapter both matter) or unmounted the component.
+      if (controller.signal.aborted || routeScopeRef.current !== startedScope) {
+        return;
+      }
       toast.success(t('chapter_revisions.restore.success'));
       setRestoreTarget(null);
       onRestored?.();
     } catch (error) {
-      if (chapterRef.current !== startedForChapter) return;
+      if (controller.signal.aborted || routeScopeRef.current !== startedScope) {
+        return;
+      }
       const info = getNovelApiErrorInfo(
         error,
         t('chapter_revisions.restore.error.description'),
@@ -383,7 +408,15 @@ export function NovelChapterRevisions({
         );
       }
     } finally {
-      if (chapterRef.current === startedForChapter) {
+      if (restoreControllerRef.current === controller) {
+        restoreControllerRef.current = null;
+      }
+      // A stale restore must not re-enable the restore action of the route that
+      // replaced it.
+      if (
+        !controller.signal.aborted &&
+        routeScopeRef.current === startedScope
+      ) {
         setRestoring(false);
       }
     }

@@ -1033,6 +1033,8 @@ describe('NovelChapterDetail', () => {
       'project-1',
       'chapter-1',
       'cr-2',
+      {},
+      expect.any(AbortSignal),
     );
   });
 
