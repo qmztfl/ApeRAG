@@ -158,7 +158,16 @@ export function NovelChapterDetail({
     setContentStatus('loading');
     getNovelChapterContent(projectId, chapterId, controller.signal)
       .then((data) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
+        // A body that belongs to another chapter must never become the text on
+        // screen or the optimistic concurrency baseline for this chapter.
+        if (data.chapter_id !== chapterId) {
+          setContent(null);
+          setContentRevisionId(null);
+          setContentError(contentErrorFallback);
+          setContentStatus('error');
+          return;
+        }
         setContent(data.content);
         setContentRevisionId(data.current_revision_id);
         setContentStatus('success');

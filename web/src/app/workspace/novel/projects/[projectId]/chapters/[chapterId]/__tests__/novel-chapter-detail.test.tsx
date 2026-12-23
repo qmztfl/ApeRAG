@@ -3753,4 +3753,34 @@ describe('NovelChapterDetail', () => {
     expect(screen.queryByText('refresh boom')).not.toBeInTheDocument();
     expect(screen.queryByText('Opening')).not.toBeInTheDocument();
   });
+
+  it('rejects a body that belongs to another chapter', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-9',
+      current_revision_id: 'cr-9',
+      content: 'Body of another chapter',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(
+      await screen.findByText('chapter_detail.content.error.title'),
+    ).toBeInTheDocument();
+    // Neither the mismatched text nor its revision may become the current text
+    // or the save baseline, and editing stays unavailable.
+    expect(
+      screen.queryByText('Body of another chapter'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('cr-9')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.loading'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+  });
 });
