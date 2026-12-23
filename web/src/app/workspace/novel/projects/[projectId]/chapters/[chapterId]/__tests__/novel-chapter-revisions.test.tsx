@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -109,6 +110,30 @@ function diffResult(
     hunks: [],
     ...overrides,
   };
+}
+
+/** Enter comparison mode and select the two listed revisions (cr-2, cr-1). */
+async function selectBothRevisionsForCompare() {
+  await screen.findByText('chapter_revisions.revision:2');
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'chapter_revisions.compare.button',
+    }),
+  );
+  fireEvent.click(
+    screen.getAllByRole('button', {
+      name: 'chapter_revisions.compare.select',
+    })[0],
+  );
+  fireEvent.click(
+    screen.getAllByRole('button', {
+      name: 'chapter_revisions.compare.select',
+    })[0],
+  );
+}
+
+function hunkBlock(header: string): HTMLElement {
+  return screen.getByText(header).parentElement as HTMLElement;
 }
 
 describe('NovelChapterRevisions', () => {
@@ -1339,6 +1364,348 @@ describe('NovelChapterRevisions', () => {
     expect(
       screen.queryByText('chapter_revisions.compare.hint'),
     ).not.toBeInTheDocument();
+  });
+
+  it('renders multiple hunks in API order with their own headers and lines', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const headers = ['@@ -1,2 +1,2 @@', '@@ -8,2 +8,3 @@'];
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 2,
+        removed_lines: 1,
+        hunks: [
+          {
+            header: headers[0],
+            lines: [' first context', '-first old', '+first new'],
+          },
+          {
+            header: headers[1],
+            lines: ['-second old', '+second new', '+second extra'],
+          },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(await screen.findByText('first old')).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/^@@ /).map((element) => element.textContent),
+    ).toEqual(headers);
+
+    const firstBlock = hunkBlock(headers[0]);
+    // Context lines appear on both sides of the same row.
+    expect(within(firstBlock).getAllByText('first context')).toHaveLength(2);
+    expect(within(firstBlock).getByText('first old')).toBeInTheDocument();
+    expect(
+      within(firstBlock).queryByText('second old'),
+    ).not.toBeInTheDocument();
+
+    const secondBlock = hunkBlock(headers[1]);
+    expect(within(secondBlock).getByText('second old')).toBeInTheDocument();
+    expect(
+      within(secondBlock).queryByText('first old'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('renders context, changed, added and removed rows of one hunk in order', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const header = '@@ -1,3 +1,3 @@';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 2,
+        removed_lines: 2,
+        hunks: [
+          {
+            header,
+            lines: [
+              ' ctx',
+              '-old',
+              '+new',
+              '+added only',
+              '-removed only',
+              ' tail',
+            ],
+          },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    await screen.findByText(header);
+
+    const block = hunkBlock(header);
+    expect(await within(block).findByText('old')).toBeInTheDocument();
+    // Context lines are rendered on both sides.
+    expect(within(block).getAllByText('ctx')).toHaveLength(2);
+    expect(within(block).getAllByText('tail')).toHaveLength(2);
+    expect(within(block).getByText('new')).toBeInTheDocument();
+    expect(within(block).getByText('added only')).toBeInTheDocument();
+    expect(within(block).getByText('removed only')).toBeInTheDocument();
+
+    const ordered = ['ctx', 'old', 'new', 'added only', 'removed only', 'tail'];
+    const nodes = ordered.map((text) => within(block).getAllByText(text)[0]);
+    for (let index = 1; index < nodes.length; index += 1) {
+      expect(
+        nodes[index - 1].compareDocumentPosition(nodes[index]) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+  });
+
+  it('keeps additions-only, removals-only and mixed hunks separate', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const addHeader = '@@ -1,0 +1,2 @@';
+    const removeHeader = '@@ -5,2 +5,0 @@';
+    const mixedHeader = '@@ -9 +9 @@';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 3,
+        removed_lines: 3,
+        hunks: [
+          { header: addHeader, lines: ['+add one', '+add two'] },
+          { header: removeHeader, lines: ['-del one', '-del two'] },
+          { header: mixedHeader, lines: ['-mix old', '+mix new'] },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    await screen.findByText(addHeader);
+
+    const addBlock = hunkBlock(addHeader);
+    const removeBlock = hunkBlock(removeHeader);
+    const mixedBlock = hunkBlock(mixedHeader);
+
+    expect(await within(addBlock).findByText('add one')).toBeInTheDocument();
+    expect(within(addBlock).getByText('add two')).toBeInTheDocument();
+    expect(within(addBlock).queryByText('del one')).not.toBeInTheDocument();
+
+    expect(within(removeBlock).getByText('del one')).toBeInTheDocument();
+    expect(within(removeBlock).getByText('del two')).toBeInTheDocument();
+    expect(within(removeBlock).queryByText('add one')).not.toBeInTheDocument();
+
+    expect(within(mixedBlock).getByText('mix old')).toBeInTheDocument();
+    expect(within(mixedBlock).getByText('mix new')).toBeInTheDocument();
+  });
+
+  it('skips an empty hunk without breaking the surrounding hunks', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const firstHeader = '@@ -1 +1 @@';
+    const emptyHeader = '@@ -4,0 +4,0 @@';
+    const lastHeader = '@@ -10 +11 @@';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 2,
+        removed_lines: 1,
+        hunks: [
+          { header: firstHeader, lines: ['-first old', '+first new'] },
+          { header: emptyHeader, lines: [] },
+          { header: lastHeader, lines: ['-last old', '+last new'] },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(await screen.findByText('first new')).toBeInTheDocument();
+    expect(screen.getByText('last new')).toBeInTheDocument();
+    expect(screen.queryByText(emptyHeader)).not.toBeInTheDocument();
+    expect(
+      screen.getAllByText(/^@@ /).map((element) => element.textContent),
+    ).toEqual([firstHeader, lastHeader]);
+  });
+
+  it('never renders the end-of-file marker as body content', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const header = '@@ -1 +1 @@';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        removed_lines: 1,
+        hunks: [
+          {
+            header,
+            lines: [
+              '-old ending',
+              '+new ending',
+              '\\ No newline at end of file',
+            ],
+          },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    await screen.findByText(header);
+
+    const block = hunkBlock(header);
+    expect(await within(block).findByText('old ending')).toBeInTheDocument();
+    expect(within(block).getByText('new ending')).toBeInTheDocument();
+    expect(
+      within(block).queryByText(/No newline at end of file/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\\ No newline/)).not.toBeInTheDocument();
+  });
+
+  it('renders Chinese, punctuation, emoji, markdown and empty lines intact', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const header = '@@ -1,2 +1,2 @@';
+    const specialLine = '**加粗** 🚀 “引号” `code` <tag> & #';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        removed_lines: 1,
+        hunks: [
+          {
+            header,
+            lines: [' 第一章 雪夜', '-旧句。', '+', ` ${specialLine}`],
+          },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    await screen.findByText(header);
+
+    const block = hunkBlock(header);
+    expect(await within(block).findByText('旧句。')).toBeInTheDocument();
+    // The special-character context line is shown on both sides, intact.
+    expect(within(block).getAllByText(specialLine)).toHaveLength(2);
+    expect(within(block).getAllByText('第一章 雪夜')).toHaveLength(2);
+    // An empty added line adds no visible prefix/content.
+    expect(within(block).queryByText('+')).not.toBeInTheDocument();
+    expect(within(block).queryByText('-')).not.toBeInTheDocument();
+  });
+
+  it('shows backend added/removed line counts instead of recomputed rows', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const header = '@@ -1 +1 @@';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        // Deliberately different from the single paired row below.
+        added_lines: 9,
+        removed_lines: 4,
+        hunks: [{ header, lines: ['-a', '+b'] }],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.stats:9,4'),
+    ).toBeInTheDocument();
+  });
+
+  it('requests the diff once for a multi-hunk comparison and no bodies', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 2,
+        removed_lines: 1,
+        hunks: [
+          { header: '@@ -1 +1 @@', lines: ['-first old', '+first new'] },
+          { header: '@@ -7 +7 @@', lines: ['-second old', '+second new'] },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    // One selected revision is not enough to start a comparison request.
+    expect(mocks.getDiff).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('first new')).toBeInTheDocument();
+    expect(screen.getByText('second new')).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+    expect(mocks.getDiff).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-2',
+      'cr-1',
+      expect.any(AbortSignal),
+    );
+    expect(mocks.getContent).not.toHaveBeenCalled();
   });
 
   it('offers restore only for non-current revisions', async () => {
