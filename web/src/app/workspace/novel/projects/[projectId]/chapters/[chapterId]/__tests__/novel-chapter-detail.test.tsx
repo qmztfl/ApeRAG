@@ -352,9 +352,14 @@ describe('NovelChapterDetail', () => {
     expect(
       await screen.findByText('chapter_detail.content.empty'),
     ).toBeInTheDocument();
+    expect(screen.getAllByText('chapter_detail.content.empty')).toHaveLength(1);
+    expect(
+      screen.queryByText('chapter_detail.content.loading'),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByText('chapter_detail.content.error.title'),
     ).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
   });
 
   it('treats a blank body as empty instead of an error', async () => {
@@ -370,6 +375,14 @@ describe('NovelChapterDetail', () => {
     expect(
       await screen.findByText('chapter_detail.content.empty'),
     ).toBeInTheDocument();
+    // A whitespace-only body must never be rendered as markdown content.
+    expect(screen.getAllByText('chapter_detail.content.empty')).toHaveLength(1);
+    expect(
+      screen.queryByText('chapter_detail.content.loading'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.error.title'),
+    ).not.toBeInTheDocument();
     expect(screen.getByText('Opening')).toBeInTheDocument();
   });
 
@@ -1069,6 +1082,12 @@ describe('NovelChapterDetail', () => {
       ).toHaveLength(2),
     );
     expect(screen.getAllByText('chapter_revisions.current')).toHaveLength(1);
+    // metadata.current_revision_id, the body response and the newest history
+    // entry all point at the same restored revision (cr-3): the metadata panel
+    // shows it, the body text only exists in the cr-3 response and the single
+    // "current" badge belongs to the newest history row.
+    expect(screen.getByText('cr-3')).toBeInTheDocument();
+    expect(screen.getAllByText('chapter_revisions.revision')).toHaveLength(3);
     expect(mocks.restoreRevision).toHaveBeenCalledTimes(1);
     expect(mocks.restoreRevision).toHaveBeenCalledWith(
       'project-1',
