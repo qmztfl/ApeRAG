@@ -3045,4 +3045,423 @@ describe('NovelChapterDetail', () => {
       consoleError.mockRestore();
     }
   });
+
+  it('hides the previous chapter immediately while the next one is pending', async () => {
+    let resolveMetadata: (value: NovelChapterItem) => void = () => {};
+    let resolveBody: (value: {
+      chapter_id: string;
+      current_revision_id: string;
+      content: string;
+    }) => void = () => {};
+    mocks.get.mockResolvedValueOnce(chapter).mockReturnValueOnce(
+      new Promise<NovelChapterItem>((resolve) => {
+        resolveMetadata = resolve;
+      }),
+    );
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: '# Markdown A',
+      })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveBody = resolve;
+        }),
+      );
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    expect(await screen.findByText('Markdown A')).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+
+    // Synchronously after the route change nothing from chapter-1 may remain.
+    expect(screen.queryByText('Opening')).not.toBeInTheDocument();
+    expect(screen.queryByText('It begins.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Markdown A')).not.toBeInTheDocument();
+    expect(screen.queryByText('cr-1')).not.toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole('status')
+        .some((element) =>
+          element.textContent?.includes('chapter_detail.loading'),
+        ),
+    ).toBe(true);
+
+    await act(async () => {
+      resolveMetadata(chapterB);
+      resolveBody({
+        chapter_id: 'chapter-2',
+        current_revision_id: 'cr-9',
+        content: '# Markdown B',
+      });
+    });
+
+    expect(await screen.findByText('Markdown B')).toBeInTheDocument();
+    expect(screen.getByText('Second chapter')).toBeInTheDocument();
+    expect(screen.queryByText('Markdown A')).not.toBeInTheDocument();
+    expect(screen.queryByText('Opening')).not.toBeInTheDocument();
+    expect(screen.getByText('cr-9')).toBeInTheDocument();
+  });
+
+  it('hides the previous project data immediately with the same chapter id', async () => {
+    const projectTwoChapter: NovelChapterItem = {
+      ...chapter,
+      project_id: 'project-2',
+      title: 'Project two chapter',
+      summary: 'Project two summary.',
+      current_revision_id: 'cr-9',
+    };
+    let resolveMetadata: (value: NovelChapterItem) => void = () => {};
+    let resolveBody: (value: {
+      chapter_id: string;
+      current_revision_id: string;
+      content: string;
+    }) => void = () => {};
+    mocks.get.mockResolvedValueOnce(chapter).mockReturnValueOnce(
+      new Promise<NovelChapterItem>((resolve) => {
+        resolveMetadata = resolve;
+      }),
+    );
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Project one body',
+      })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveBody = resolve;
+        }),
+      );
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    expect(await screen.findByText('Project one body')).toBeInTheDocument();
+
+    rerender(
+      <NovelChapterDetail projectId="project-2" chapterId="chapter-1" />,
+    );
+
+    expect(screen.queryByText('Opening')).not.toBeInTheDocument();
+    expect(screen.queryByText('Project one body')).not.toBeInTheDocument();
+    expect(screen.queryByText('cr-1')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveMetadata(projectTwoChapter);
+      resolveBody({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-9',
+        content: 'Project two body',
+      });
+    });
+
+    expect(await screen.findByText('Project two body')).toBeInTheDocument();
+    expect(screen.getByText('Project two chapter')).toBeInTheDocument();
+    expect(screen.queryByText('Project one body')).not.toBeInTheDocument();
+    expect(screen.getByText('cr-9')).toBeInTheDocument();
+  });
+
+  it('renders metadata first and the body afterwards without mixing', async () => {
+    let resolveBody: (value: {
+      chapter_id: string;
+      current_revision_id: string;
+      content: string;
+    }) => void = () => {};
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockReturnValue(
+      new Promise((resolve) => {
+        resolveBody = resolve;
+      }),
+    );
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(await screen.findByText('Opening')).toBeInTheDocument();
+    expect(screen.getByText('It begins.')).toBeInTheDocument();
+    expect(screen.getByText('project-1')).toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole('status')
+        .some((element) =>
+          element.textContent?.includes('chapter_detail.content.loading'),
+        ),
+    ).toBe(true);
+
+    await act(async () => {
+      resolveBody({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Body arrives second',
+      });
+    });
+
+    expect(await screen.findByText('Body arrives second')).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+    expect(screen.getByText('project-1')).toBeInTheDocument();
+  });
+
+  it('renders the body that arrived before the metadata', async () => {
+    let resolveMetadata: (value: NovelChapterItem) => void = () => {};
+    mocks.get.mockReturnValue(
+      new Promise<NovelChapterItem>((resolve) => {
+        resolveMetadata = resolve;
+      }),
+    );
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Body arrives first',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('Body arrives first')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveMetadata(chapter);
+    });
+
+    expect(await screen.findByText('Body arrives first')).toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+    expect(screen.getByText('project-1')).toBeInTheDocument();
+  });
+
+  it('shows only the metadata error when both requests fail', async () => {
+    mocks.get.mockRejectedValue({
+      response: { status: 500, data: { message: 'metadata bad' } },
+    });
+    mocks.getContent.mockRejectedValue({
+      response: { status: 500, data: { message: 'body bad' } },
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(await screen.findByText('metadata bad')).toBeInTheDocument();
+    expect(screen.getByText('chapter_detail.error.title')).toBeInTheDocument();
+    expect(screen.queryByText('body bad')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.error.title'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('clears the old body error while retrying and reports only the newest', async () => {
+    let rejectSecond: (reason?: unknown) => void = () => {};
+    let bodyCalls = 0;
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockImplementation(() => {
+      bodyCalls += 1;
+      if (bodyCalls === 1) {
+        return Promise.reject({
+          response: { status: 500, data: { message: 'first body boom' } },
+        });
+      }
+      if (bodyCalls === 2) {
+        return new Promise((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      }
+      if (bodyCalls === 3) {
+        return Promise.reject({
+          response: { status: 500, data: { message: 'fresh body boom' } },
+        });
+      }
+      return Promise.resolve({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Recovered body',
+      });
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(await screen.findByText('first body boom')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(2));
+
+    // While the retry is pending the previous error is cleared.
+    expect(screen.queryByText('first body boom')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.error.title'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+
+    await act(async () => {
+      rejectSecond({
+        response: { status: 500, data: { message: 'second body boom' } },
+      });
+    });
+    expect(await screen.findByText('second body boom')).toBeInTheDocument();
+    expect(screen.queryByText('first body boom')).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(3));
+
+    await waitFor(() =>
+      expect(screen.getByText('fresh body boom')).toBeInTheDocument(),
+    );
+    expect(screen.queryByText('second body boom')).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+  });
+
+  it('clears the old metadata error while retrying', async () => {
+    let resolveRetry: (value: NovelChapterItem) => void = () => {};
+    let metadataCalls = 0;
+    mocks.get.mockImplementation(() => {
+      metadataCalls += 1;
+      if (metadataCalls === 1) {
+        return Promise.reject({
+          response: { status: 500, data: { message: 'first metadata boom' } },
+        });
+      }
+      return new Promise<NovelChapterItem>((resolve) => {
+        resolveRetry = resolve;
+      });
+    });
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(await screen.findByText('first metadata boom')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_detail.error.retry' }),
+    );
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+
+    expect(screen.queryByText('first metadata boom')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.error.title'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'chapter_detail.loading',
+    );
+
+    await act(async () => {
+      resolveRetry({
+        ...chapter,
+        title: 'Recovered chapter',
+        summary: 'Recovered summary.',
+      });
+    });
+
+    expect(await screen.findByText('Recovered chapter')).toBeInTheDocument();
+    expect(screen.getByText('Recovered summary.')).toBeInTheDocument();
+    expect(screen.getByText('project-1')).toBeInTheDocument();
+  });
+
+  it('shows the empty body hint for an empty string after a retry', async () => {
+    let bodyCalls = 0;
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockImplementation(() => {
+      bodyCalls += 1;
+      if (bodyCalls === 1) {
+        return Promise.reject({
+          response: { status: 500, data: { message: 'body boom' } },
+        });
+      }
+      return Promise.resolve({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: '',
+      });
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(await screen.findByText('body boom')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_detail.content.empty'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.error.title'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('body boom')).not.toBeInTheDocument();
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+  });
+
+  it('refreshes after a restore without showing the previous body during loading', async () => {
+    let resolveMetadata: (value: NovelChapterItem) => void = () => {};
+    mocks.get
+      .mockResolvedValueOnce({ ...chapter, current_revision_id: 'cr-2' })
+      .mockReturnValueOnce(
+        new Promise<NovelChapterItem>((resolve) => {
+          resolveMetadata = resolve;
+        }),
+      );
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Original body',
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-3',
+        content: 'Restored body',
+      });
+    mocks.listRevisions.mockResolvedValue(
+      revisionListResponse([
+        revisionItem({ id: 'cr-2', revision_number: 2 }),
+        revisionItem({ id: 'cr-1', revision_number: 1 }),
+      ]),
+    );
+    mocks.restoreRevision.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-3',
+      revision_number: 3,
+      current_revision_id: 'cr-3',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T10:00:00Z',
+      document_sync_status: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    openFirstRestoreDialog();
+
+    // Content resolves first, but the page keeps loading until metadata lands:
+    // the old body must not be shown next to the incoming revision.
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('Original body')).not.toBeInTheDocument();
+    expect(screen.queryByText('Restored body')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveMetadata({
+        ...chapter,
+        title: 'Restored chapter',
+        current_revision_id: 'cr-3',
+      });
+    });
+
+    expect(await screen.findByText('Restored body')).toBeInTheDocument();
+    expect(screen.getByText('Restored chapter')).toBeInTheDocument();
+    expect(screen.queryByText('Original body')).not.toBeInTheDocument();
+  });
 });
