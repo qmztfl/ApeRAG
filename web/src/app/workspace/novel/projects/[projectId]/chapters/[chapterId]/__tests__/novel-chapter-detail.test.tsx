@@ -947,4 +947,101 @@ describe('NovelChapterDetail', () => {
       'cr-2',
     );
   });
+
+  it('edits against the restored revision after a restore', async () => {
+    const revision = (id: string, number: number) => ({
+      id,
+      chapter_id: 'chapter-1',
+      revision_number: number,
+      content_hash: 'hash',
+      content_format: 'markdown',
+      word_count: 2,
+      change_summary: null,
+      source_type: 'MANUAL',
+      created_by: 'user-1',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Current body',
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-3',
+        content: 'Restored body',
+      });
+    mocks.listRevisions.mockResolvedValue({
+      items: [revision('cr-3', 3), revision('cr-2', 2), revision('cr-1', 1)],
+      total: 3,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+      has_next: false,
+      has_prev: false,
+    });
+    mocks.restoreRevision.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-3',
+      revision_number: 3,
+      current_revision_id: 'cr-3',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T10:00:00Z',
+      document_sync_status: null,
+    });
+    mocks.saveContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-4',
+      revision_number: 4,
+      current_revision_id: 'cr-4',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T11:00:00Z',
+      document_sync_status: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Current body');
+
+    // Restore one of the historical revisions shown in the history list.
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+
+    expect(await screen.findByText('Restored body')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.edit',
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText('chapter_detail.content.editor.label'),
+      { target: { value: 'Edited after restore' } },
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.editor.save',
+      }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.saveContent).toHaveBeenCalledWith('project-1', 'chapter-1', {
+        content: 'Edited after restore',
+        base_revision_id: 'cr-3',
+      }),
+    );
+  });
 });

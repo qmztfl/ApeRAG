@@ -385,3 +385,86 @@ async def test_restore_keeps_the_best_effort_document_sync_contract(
     # The revision is already durable; sync failures must not fail the restore.
     assert calls[-1]["raise_on_failure"] is False
     assert "document_sync_status" in response.json()
+
+
+# --------------------------------------------------------------------------- #
+# Regression: document sync failure and the restore -> edit hand-off
+# --------------------------------------------------------------------------- #
+async def test_restore_persists_the_revision_even_when_document_sync_fails(
+    client, app, project_service, chapter_service, revision_service
+):
+    project, chapter, first, _second = await _seed(project_service, chapter_service, revision_service)
+    _login(app)
+
+    response = await client.post(_restore_path(project.id, chapter.id, first.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    # The unit fixture project has no collection to mirror into, so the real
+    # sync service fails and must only mark the chapter as FAILED.
+    assert body["document_sync_status"] == "FAILED"
+
+    content = await client.get(_revision_content_path(project.id, chapter.id, body["revision_id"]))
+    assert content.json()["content"] == "First body"
+
+    detail = await client.get(f"{_chapters_path(project.id)}/{chapter.id}")
+    assert detail.json()["current_revision_id"] == body["revision_id"]
+
+    # The chapter row records the failed mirror sync without losing the body.
+    chapter_row = await chapter_service.get_project_chapter(project.id, chapter.id, USER)
+    assert chapter_row.document_sync_status == "FAILED"
+
+
+async def test_restore_then_edit_uses_the_restored_revision_as_base(client, app, project_service):
+    project = await _make_project(project_service)
+    _login(app)
+
+    created = await client.post(_chapters_path(project.id), json={"title": "Chapter"})
+    assert created.status_code == 201
+    chapter_id = created.json()["id"]
+    content_path = f"{_chapters_path(project.id)}/{chapter_id}/content"
+
+    first = await client.post(content_path, json={"content": "First body", "base_revision_id": None})
+    second = await client.post(
+        content_path,
+        json={"content": "Second body", "base_revision_id": first.json()["revision_id"]},
+    )
+    assert second.status_code == 200
+    assert second.json()["revision_number"] == 2
+
+    history = await client.get(_history_path(project.id, chapter_id))
+    assert history.json()["total"] == 2
+    old_body = await client.get(_revision_content_path(project.id, chapter_id, first.json()["revision_id"]))
+    assert old_body.json()["content"] == "First body"
+
+    restored = await client.post(_restore_path(project.id, chapter_id, first.json()["revision_id"]))
+    assert restored.status_code == 200
+    restored_id = restored.json()["revision_id"]
+
+    history_after = await client.get(_history_path(project.id, chapter_id))
+    assert history_after.json()["items"][0]["id"] == restored_id
+    assert history_after.json()["items"][0]["source_type"] == "RESTORE"
+
+    detail = await client.get(f"{_chapters_path(project.id)}/{chapter_id}")
+    assert detail.json()["current_revision_id"] == restored_id
+
+    # Editing after a restore must succeed against the restored revision.
+    edited = await client.post(content_path, json={"content": "Third body", "base_revision_id": restored_id})
+    assert edited.status_code == 200
+    assert edited.json()["revision_number"] == 4
+
+    # A stale baseline must not overwrite the newer revision.
+    stale = await client.post(
+        content_path,
+        json={"content": "Stale body", "base_revision_id": second.json()["revision_id"]},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error_code"] == "NOVEL_CONCURRENT_MODIFICATION"
+
+    detail_after = await client.get(f"{_chapters_path(project.id)}/{chapter_id}")
+    assert detail_after.json()["current_revision_id"] == edited.json()["revision_id"]
+
+    # The original historical revision is still immutable and readable.
+    original_again = await client.get(_revision_content_path(project.id, chapter_id, first.json()["revision_id"]))
+    assert original_again.json()["content"] == "First body"
+    assert original_again.json()["revision_number"] == 1
