@@ -958,7 +958,12 @@ describe('NovelChapterRevisions', () => {
   it('renders an empty diff without breaking the comparison panel', async () => {
     mocks.list.mockResolvedValue(listResult());
     mocks.getDiff.mockResolvedValue(
-      diffResult({ changed: true, added_lines: 0, removed_lines: 0 }),
+      diffResult({
+        changed: true,
+        added_lines: 0,
+        removed_lines: 0,
+        unified_diff: '',
+      }),
     );
 
     render(
@@ -988,6 +993,14 @@ describe('NovelChapterRevisions', () => {
     expect(
       await screen.findByText('chapter_revisions.compare.empty'),
     ).toBeInTheDocument();
+    // ``changed=true`` with no hunks must not be shown as identical or as a
+    // diff with rows/legend.
+    expect(
+      screen.queryByText('chapter_revisions.compare.identical'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.legend.added'),
+    ).not.toBeInTheDocument();
     expect(
       screen.getAllByText('chapter_revisions.revision:2').length,
     ).toBeGreaterThan(1);
@@ -1706,6 +1719,330 @@ describe('NovelChapterRevisions', () => {
       expect.any(AbortSignal),
     );
     expect(mocks.getContent).not.toHaveBeenCalled();
+  });
+
+  it('renders every valid hunk header exactly once and no file markers', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const headers = ['@@ -1 +1 @@', '@@ -6 +6 @@', '@@ -12 +12 @@'];
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 3,
+        removed_lines: 3,
+        unified_diff: [
+          '--- revision:2',
+          '+++ revision:1',
+          headers[0],
+          '-one old',
+          '+one new',
+          headers[1],
+          '-two old',
+          '+two new',
+          headers[2],
+          '-three old',
+          '+three new',
+        ].join('\n'),
+        hunks: [
+          { header: headers[0], lines: ['-one old', '+one new'] },
+          { header: headers[1], lines: ['-two old', '+two new'] },
+          { header: headers[2], lines: ['-three old', '+three new'] },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(await screen.findByText('one new')).toBeInTheDocument();
+    for (const header of headers) {
+      expect(screen.getAllByText(header)).toHaveLength(1);
+    }
+    expect(screen.queryByText(/^--- revision:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\+\+\+ revision:/)).not.toBeInTheDocument();
+    expect(
+      screen.getAllByText(/^@@ /).map((element) => element.textContent),
+    ).toEqual(headers);
+  });
+
+  it('styles removed, added and context cells distinctly', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    const header = '@@ -1,2 +1,2 @@';
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 2,
+        removed_lines: 1,
+        hunks: [
+          {
+            header,
+            lines: ['-removed text', '+paired new', '+added text', ' note'],
+          },
+        ],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    await screen.findByText(header);
+
+    const block = hunkBlock(header);
+    expect(await within(block).findByText('removed text')).toBeInTheDocument();
+    expect(within(block).getByText('removed text').className).toContain(
+      'bg-red-500/10',
+    );
+    expect(within(block).getByText('paired new').className).toContain(
+      'bg-green-500/10',
+    );
+    expect(within(block).getByText('added text').className).toContain(
+      'bg-green-500/10',
+    );
+
+    const contextCells = within(block).getAllByText('note');
+    expect(contextCells).toHaveLength(2);
+    for (const cell of contextCells) {
+      expect(cell.className).not.toContain('bg-red-500/10');
+      expect(cell.className).not.toContain('bg-green-500/10');
+    }
+  });
+
+  it('shows the two compared revision labels in left/right order', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getDiff.mockResolvedValue(diffResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    const leftLabels = await screen.findAllByText(
+      'chapter_revisions.revision:2',
+    );
+    const rightLabels = screen.getAllByText('chapter_revisions.revision:1');
+    // One label in the revision list, one in the comparison panel.
+    expect(leftLabels).toHaveLength(2);
+    expect(rightLabels).toHaveLength(2);
+    expect(
+      leftLabels[1].compareDocumentPosition(rightLabels[1]) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('keeps the loading state until the diff resolves', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    let resolveDiff: (value: NovelRevisionDiff) => void = () => {};
+    const pendingDiff = new Promise<NovelRevisionDiff>((resolve) => {
+      resolveDiff = resolve;
+    });
+    mocks.getDiff.mockReturnValue(pendingDiff);
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.loading'),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveDiff(diffResult());
+    });
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.identical'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.loading'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('drops the previous diff when the replacement pair fails', async () => {
+    mocks.list.mockResolvedValue(
+      listResult({
+        items: [
+          revision(),
+          revision({ id: 'cr-1', revision_number: 1 }),
+          revision({ id: 'cr-0', revision_number: 0 }),
+        ],
+        total: 3,
+      }),
+    );
+    mocks.getDiff
+      .mockResolvedValueOnce(
+        diffResult({
+          changed: true,
+          added_lines: 1,
+          hunks: [
+            { header: '@@ -1 +1 @@', lines: ['-first old', '+first new'] },
+          ],
+        }),
+      )
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'boom' } },
+      });
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(await screen.findByText('first new')).toBeInTheDocument();
+
+    // Replace the right side so the new pair request fails.
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.compare.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('first new')).not.toBeInTheDocument();
+    expect(screen.queryByText('first old')).not.toBeInTheDocument();
+  });
+
+  it('sends from/to in the order the revisions were selected', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        hunks: [{ header: '@@ -1 +1 @@', lines: ['-left old', '+left new'] }],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    // Pick the older revision first so it becomes the "from" side.
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[1],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+
+    expect(await screen.findByText('left new')).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-1',
+      'cr-2',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('does not request another diff after the chapter changes', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        hunks: [
+          {
+            header: '@@ -1 +1 @@',
+            lines: ['-chapter one old', '+chapter one new'],
+          },
+        ],
+      }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+    expect(await screen.findByText('chapter one new')).toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-2"
+        currentRevisionId={null}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.compare.title'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText('chapter one new')).not.toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders an additions-only hunk from an empty old body', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.getDiff.mockResolvedValue(
+      diffResult({
+        changed: true,
+        added_lines: 1,
+        removed_lines: 0,
+        unified_diff:
+          '--- revision:1\n+++ revision:2\n@@ -0,0 +1 @@\n+first line',
+        hunks: [{ header: '@@ -0,0 +1 @@', lines: ['+first line'] }],
+      }),
+    );
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await selectBothRevisionsForCompare();
+
+    expect(await screen.findByText('first line')).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.compare.stats:1,0'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_revisions.compare.identical'),
+    ).not.toBeInTheDocument();
   });
 
   it('offers restore only for non-current revisions', async () => {

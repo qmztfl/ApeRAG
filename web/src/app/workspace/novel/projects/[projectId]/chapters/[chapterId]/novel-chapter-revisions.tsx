@@ -104,6 +104,9 @@ export function NovelChapterRevisions({
     left: null,
     right: null,
   });
+  // Chapter (and project) the current comparison selection belongs to, so a
+  // chapter switch never triggers a diff request with stale revision ids.
+  const selectionScopeRef = useRef<string | null>(null);
 
   useEffect(() => {
     chapterRef.current = chapterId;
@@ -230,6 +233,7 @@ export function NovelChapterRevisions({
     setCompareOpen(false);
     setLeftId(null);
     setRightId(null);
+    selectionScopeRef.current = null;
     setCompareDiff(null);
     setCompareError('');
     setSelectionNotice(false);
@@ -239,7 +243,11 @@ export function NovelChapterRevisions({
   }, [projectId, chapterId]);
 
   useEffect(() => {
-    if (!leftId || !rightId) {
+    if (
+      !leftId ||
+      !rightId ||
+      selectionScopeRef.current !== `${projectId}:${chapterId}`
+    ) {
       setCompareDiff(null);
       setCompareError('');
       return;
@@ -294,6 +302,7 @@ export function NovelChapterRevisions({
   ]);
 
   const clearSelection = () => {
+    selectionScopeRef.current = null;
     setLeftId(null);
     setRightId(null);
   };
@@ -308,6 +317,7 @@ export function NovelChapterRevisions({
 
   const selectForCompare = (revisionId: string) => {
     setSelectionNotice(false);
+    selectionScopeRef.current = `${projectId}:${chapterId}`;
     if (leftId === revisionId) {
       setLeftId(null);
       return;

@@ -561,22 +561,26 @@ describe('getNovelChapterRevisionDiff', () => {
 
   it('requests the diff of both revisions with encoded chapter ids', async () => {
     const signal = new AbortController().signal;
-    get.mockResolvedValue({
-      data: {
-        old_label: 'revision:1',
-        new_label: 'revision:2',
-        unified_diff: '@@ -1 +1 @@\n-old line\n+new line',
-        added_lines: 1,
-        removed_lines: 1,
-        changed: true,
-        hunks: [
-          {
-            header: '@@ -1 +1 @@',
-            lines: ['-old line', '+new line'],
-          },
-        ],
-      },
-    });
+    const payload = {
+      old_label: 'revision:1',
+      new_label: 'revision:2',
+      unified_diff:
+        '--- revision:1\n+++ revision:2\n@@ -1,2 +1,2 @@\n same\n-old line\n+new line\n@@ -9 +9 @@\n-old tail\n+new tail',
+      added_lines: 2,
+      removed_lines: 2,
+      changed: true,
+      hunks: [
+        {
+          header: '@@ -1,2 +1,2 @@',
+          lines: [' same', '-old line', '+new line'],
+        },
+        {
+          header: '@@ -9 +9 @@',
+          lines: ['-old tail', '+new tail'],
+        },
+      ],
+    };
+    get.mockResolvedValue({ data: payload });
 
     const result = await getNovelChapterRevisionDiff(
       'np-1',
@@ -594,11 +598,15 @@ describe('getNovelChapterRevisionDiff', () => {
         signal,
       },
     );
-    expect(result.changed).toBe(true);
-    expect(result.added_lines).toBe(1);
-    expect(result.removed_lines).toBe(1);
-    expect(result.hunks[0].header).toBe('@@ -1 +1 @@');
-    expect(result.hunks[0].lines).toEqual(['-old line', '+new line']);
+    // The client must pass through every backend field unchanged.
+    expect(result).toEqual(payload);
+    expect(result.hunks.map((hunk) => hunk.header)).toEqual([
+      '@@ -1,2 +1,2 @@',
+      '@@ -9 +9 @@',
+    ]);
+    expect(result.hunks[0].lines).toEqual([' same', '-old line', '+new line']);
+    expect(result.old_label).toBe('revision:1');
+    expect(result.new_label).toBe('revision:2');
   });
 
   it('supports requests without an abort signal', async () => {
