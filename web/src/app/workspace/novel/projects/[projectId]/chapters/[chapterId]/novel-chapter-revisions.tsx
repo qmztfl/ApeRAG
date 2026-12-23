@@ -5,12 +5,24 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
-import type { NovelRevisionListResult } from '@/lib/api/novel-projects';
+import type {
+  NovelRevisionItem,
+  NovelRevisionListResult,
+} from '@/lib/api/novel-projects';
 import {
   NOVEL_REVISIONS_PAGE_SIZE,
   getNovelChapterRevisionContent,
   listNovelChapterRevisions,
+  restoreNovelChapterRevision,
 } from '@/lib/api/novel-projects';
 import { buildDiffRows } from '@/lib/text-diff';
 import {
@@ -20,11 +32,13 @@ import {
   EyeOff,
   History,
   LoaderCircle,
+  RotateCcw,
   RotateCw,
   X,
 } from 'lucide-react';
 import { useFormatter, useTranslations } from 'next-intl';
 import { Fragment, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
 
 type LoadStatus = 'loading' | 'success' | 'error';
 
@@ -43,12 +57,15 @@ interface NovelChapterRevisionsProps {
   chapterId: string;
   /** Used to mark the revision the chapter currently points at. */
   currentRevisionId: string | null;
+  /** Called after a successful restore so the chapter body can be reloaded. */
+  onRestored?: () => void;
 }
 
 export function NovelChapterRevisions({
   projectId,
   chapterId,
   currentRevisionId,
+  onRestored,
 }: NovelChapterRevisionsProps) {
   const t = useTranslations('page_novel_projects');
   const format = useFormatter();
@@ -74,10 +91,20 @@ export function NovelChapterRevisions({
   const [compareError, setCompareError] = useState('');
   const [compareReloadKey, setCompareReloadKey] = useState(0);
   const [selectionNotice, setSelectionNotice] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<NovelRevisionItem | null>(
+    null,
+  );
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState('');
+  const chapterRef = useRef(chapterId);
   const selectionRef = useRef<{ left: string | null; right: string | null }>({
     left: null,
     right: null,
   });
+
+  useEffect(() => {
+    chapterRef.current = chapterId;
+  }, [chapterId]);
 
   const errorFallback = t('chapter_revisions.error.description');
   const viewErrorFallback = t('chapter_revisions.viewer.error.description');
@@ -204,6 +231,9 @@ export function NovelChapterRevisions({
     setRightContent('');
     setCompareError('');
     setSelectionNotice(false);
+    setRestoreTarget(null);
+    setRestoreError('');
+    setRestoring(false);
   }, [projectId, chapterId]);
 
   useEffect(() => {
@@ -313,6 +343,49 @@ export function NovelChapterRevisions({
     setPage(Math.max(1, next));
   };
 
+  const closeRestoreDialog = () => {
+    if (restoring) return;
+    setRestoreTarget(null);
+    setRestoreError('');
+  };
+
+  const handleRestore = async () => {
+    if (!restoreTarget || restoring) return;
+    const startedForChapter = chapterId;
+
+    setRestoring(true);
+    setRestoreError('');
+    try {
+      await restoreNovelChapterRevision(projectId, chapterId, restoreTarget.id);
+      // Ignore a response that lands after the user switched chapters.
+      if (chapterRef.current !== startedForChapter) return;
+      toast.success(t('chapter_revisions.restore.success'));
+      setRestoreTarget(null);
+      onRestored?.();
+    } catch (error) {
+      if (chapterRef.current !== startedForChapter) return;
+      const info = getNovelApiErrorInfo(
+        error,
+        t('chapter_revisions.restore.error.description'),
+      );
+      if (info.status === 409) {
+        setRestoreError(t('chapter_revisions.restore.error.conflict'));
+      } else if (info.status === 401) {
+        setRestoreError(t('chapter_revisions.restore.error.unauthorized'));
+      } else if (info.status === 404) {
+        setRestoreError(t('chapter_revisions.restore.error.not_found'));
+      } else {
+        setRestoreError(
+          info.message || t('chapter_revisions.restore.error.description'),
+        );
+      }
+    } finally {
+      if (chapterRef.current === startedForChapter) {
+        setRestoring(false);
+      }
+    }
+  };
+
   const renderContent = () => {
     if (loadStatus === 'loading') {
       return (
@@ -419,6 +492,20 @@ export function NovelChapterRevisions({
                           : rightId === revision.id
                             ? t('chapter_revisions.compare.right')
                             : t('chapter_revisions.compare.select')}
+                      </Button>
+                    ) : null}
+                    {revision.id !== currentRevisionId ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setRestoreError('');
+                          setRestoreTarget(revision);
+                        }}
+                      >
+                        <RotateCcw />
+                        {t('chapter_revisions.restore.button')}
                       </Button>
                     ) : null}
                   </div>
@@ -760,37 +847,107 @@ export function NovelChapterRevisions({
   };
 
   return (
-    <Card className="gap-3 rounded-md">
-      <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
-        <CardTitle className="text-sm">
-          {t('chapter_revisions.title')}
-        </CardTitle>
-        {loadStatus === 'success' && result && result.items.length > 0 ? (
-          <Button
-            type="button"
-            size="sm"
-            variant={compareOpen ? 'default' : 'outline'}
-            aria-pressed={compareOpen}
-            onClick={() => {
-              if (compareOpen) {
-                exitCompare();
-              } else {
-                setSelectionNotice(false);
-                setCompareOpen(true);
-              }
-            }}
-          >
-            <ArrowLeftRight />
-            {compareOpen
-              ? t('chapter_revisions.compare.exit')
-              : t('chapter_revisions.compare.button')}
-          </Button>
-        ) : null}
-      </CardHeader>
-      <CardContent className="px-4">
-        {compareOpen ? renderCompare() : null}
-        {renderContent()}
-      </CardContent>
-    </Card>
+    <>
+      <Card className="gap-3 rounded-md">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 px-4">
+          <CardTitle className="text-sm">
+            {t('chapter_revisions.title')}
+          </CardTitle>
+          {loadStatus === 'success' && result && result.items.length > 0 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant={compareOpen ? 'default' : 'outline'}
+              aria-pressed={compareOpen}
+              onClick={() => {
+                if (compareOpen) {
+                  exitCompare();
+                } else {
+                  setSelectionNotice(false);
+                  setCompareOpen(true);
+                }
+              }}
+            >
+              <ArrowLeftRight />
+              {compareOpen
+                ? t('chapter_revisions.compare.exit')
+                : t('chapter_revisions.compare.button')}
+            </Button>
+          ) : null}
+        </CardHeader>
+        <CardContent className="px-4">
+          {compareOpen ? renderCompare() : null}
+          {renderContent()}
+        </CardContent>
+      </Card>
+
+      <Dialog
+        open={Boolean(restoreTarget)}
+        onOpenChange={(open) => {
+          if (!open) closeRestoreDialog();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {restoreTarget
+                ? t('chapter_revisions.restore.title', {
+                    number: String(restoreTarget.revision_number),
+                  })
+                : null}
+            </DialogTitle>
+            <DialogDescription>
+              {restoreTarget
+                ? t('chapter_revisions.restore.description', {
+                    number: String(restoreTarget.revision_number),
+                  })
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+
+          {restoreTarget ? (
+            <dl className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+              <dt>{t('chapter_revisions.fields.created_at')}:</dt>
+              <dd>
+                {format.dateTime(new Date(restoreTarget.gmt_created), 'medium')}
+              </dd>
+            </dl>
+          ) : null}
+
+          {restoreError ? (
+            <Alert variant="destructive">
+              <CircleAlert />
+              <AlertTitle>
+                {t('chapter_revisions.restore.error.title')}
+              </AlertTitle>
+              <AlertDescription>
+                <p className="break-words">{restoreError}</p>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={restoring}
+              onClick={closeRestoreDialog}
+            >
+              {t('chapter_revisions.restore.cancel')}
+            </Button>
+            <Button type="button" disabled={restoring} onClick={handleRestore}>
+              {restoring ? (
+                <LoaderCircle className="animate-spin" />
+              ) : (
+                <RotateCcw />
+              )}
+              {restoring
+                ? t('chapter_revisions.restore.restoring')
+                : t('chapter_revisions.restore.confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

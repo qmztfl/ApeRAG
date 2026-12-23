@@ -15,6 +15,8 @@ import type {
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   getContent: vi.fn(),
+  restore: vi.fn(),
+  success: vi.fn(),
 }));
 
 vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
@@ -24,8 +26,13 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     ...actual,
     listNovelChapterRevisions: mocks.list,
     getNovelChapterRevisionContent: mocks.getContent,
+    restoreNovelChapterRevision: mocks.restore,
   };
 });
+
+vi.mock('sonner', () => ({
+  toast: { success: mocks.success, error: vi.fn() },
+}));
 
 const translations = vi.hoisted(() => ({
   t: (key: string, values?: Record<string, string>) =>
@@ -90,6 +97,8 @@ describe('NovelChapterRevisions', () => {
   beforeEach(() => {
     mocks.list.mockReset();
     mocks.getContent.mockReset();
+    mocks.restore.mockReset();
+    mocks.success.mockReset();
   });
 
   it('shows a loading state while the history is fetched', () => {
@@ -1124,5 +1133,307 @@ describe('NovelChapterRevisions', () => {
     expect(
       screen.queryByText('chapter_revisions.compare.hint'),
     ).not.toBeInTheDocument();
+  });
+
+  it('offers restore only for non-current revisions', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+
+    await screen.findByText('chapter_revisions.revision:2');
+    expect(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    ).toHaveLength(1);
+
+    const row = screen
+      .getByRole('button', { name: 'chapter_revisions.restore.button' })
+      .closest('li');
+    expect(row).toHaveTextContent('chapter_revisions.revision:1');
+  });
+
+  it('opens a confirmation dialog without calling the API', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+
+    expect(
+      screen.getByText('chapter_revisions.restore.title:1'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.restore.description:1'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText('2026-12-20T10:00:00.000Z').length,
+    ).toBeGreaterThan(0);
+    expect(mocks.restore).not.toHaveBeenCalled();
+  });
+
+  it('cancelling the confirmation keeps everything untouched', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.cancel',
+      }),
+    );
+
+    expect(mocks.restore).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText('chapter_revisions.restore.title:1'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('restores the selected revision and notifies the parent', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.restore.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-3',
+      revision_number: 3,
+      current_revision_id: 'cr-3',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T10:00:00Z',
+      document_sync_status: null,
+    });
+    const onRestored = vi.fn();
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.restore).toHaveBeenCalledWith(
+        'project-1',
+        'chapter-1',
+        'cr-1',
+      ),
+    );
+    await waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+    expect(mocks.success).toHaveBeenCalledWith(
+      'chapter_revisions.restore.success',
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.restore.title:1'),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it('disables the confirmation while the restore is running', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.restore.mockReturnValue(new Promise(() => {}));
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+
+    const pending = await screen.findByRole('button', {
+      name: 'chapter_revisions.restore.restoring',
+    });
+    expect(pending).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'chapter_revisions.restore.cancel' }),
+    ).toBeDisabled();
+
+    fireEvent.click(pending);
+    fireEvent.click(pending);
+    expect(mocks.restore).toHaveBeenCalledTimes(1);
+  });
+
+  it('explains a concurrent modification without retrying automatically', async () => {
+    mocks.list.mockResolvedValue(listResult());
+    mocks.restore.mockRejectedValue({
+      response: {
+        status: 409,
+        data: { error_code: 'NOVEL_CONCURRENT_MODIFICATION' },
+      },
+    });
+    const onRestored = vi.fn();
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+        onRestored={onRestored}
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+
+    expect(
+      await screen.findByText('chapter_revisions.restore.error.conflict'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('chapter_revisions.restore.title:1'),
+    ).toBeInTheDocument();
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(mocks.restore).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps unauthorized and missing revisions to clear messages', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    const { unmount } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    mocks.restore.mockRejectedValueOnce({
+      response: { status: 401, data: { detail: 'Unauthorized' } },
+    });
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+    expect(
+      await screen.findByText('chapter_revisions.restore.error.unauthorized'),
+    ).toBeInTheDocument();
+    unmount();
+
+    render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    mocks.restore.mockRejectedValueOnce({
+      response: {
+        status: 404,
+        data: { error_code: 'NOVEL_REVISION_NOT_FOUND' },
+      },
+    });
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+    expect(
+      await screen.findByText('chapter_revisions.restore.error.not_found'),
+    ).toBeInTheDocument();
+  });
+
+  it('closes an open restore dialog when the chapter changes', async () => {
+    mocks.list.mockResolvedValue(listResult());
+
+    const { rerender } = render(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-1"
+        currentRevisionId="cr-2"
+      />,
+    );
+    await screen.findByText('chapter_revisions.revision:2');
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+
+    rerender(
+      <NovelChapterRevisions
+        projectId="project-1"
+        chapterId="chapter-2"
+        currentRevisionId={null}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.restore.title:1'),
+      ).not.toBeInTheDocument(),
+    );
   });
 });

@@ -1030,6 +1030,22 @@
           "not_found": "A selected revision or its content is no longer accessible."
         }
       },
+      "restore": {
+        "button": "Restore this revision",
+        "title": "Restore revision {number}",
+        "description": "The current body will be replaced with the body of revision {number}. This creates a new restore revision; historical revisions are never deleted or modified. Continue?",
+        "cancel": "Cancel",
+        "confirm": "Restore",
+        "restoring": "Restoring…",
+        "success": "The revision has been restored.",
+        "error": {
+          "title": "Failed to restore the revision",
+          "description": "Please try again in a moment.",
+          "unauthorized": "Your session has expired. Please sign in again.",
+          "not_found": "This revision is no longer accessible.",
+          "conflict": "The chapter body was updated elsewhere. Refresh and select the revision again."
+        }
+      },
       "fields": {
         "source": "Source",
         "word_count": "Words",

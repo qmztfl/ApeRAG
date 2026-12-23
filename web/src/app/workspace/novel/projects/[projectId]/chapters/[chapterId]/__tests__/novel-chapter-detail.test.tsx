@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   getContent: vi.fn(),
   saveContent: vi.fn(),
   listRevisions: vi.fn(),
+  restoreRevision: vi.fn(),
   format: {
     dateTime: (value: Date | string) => new Date(value).toISOString(),
   },
@@ -22,6 +23,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     getNovelChapterContent: mocks.getContent,
     saveNovelChapterContent: mocks.saveContent,
     listNovelChapterRevisions: mocks.listRevisions,
+    restoreNovelChapterRevision: mocks.restoreRevision,
   };
 });
 
@@ -62,6 +64,7 @@ describe('NovelChapterDetail', () => {
     });
     mocks.saveContent.mockReset();
     mocks.listRevisions.mockReset();
+    mocks.restoreRevision.mockReset();
     mocks.listRevisions.mockResolvedValue({
       items: [],
       total: 0,
@@ -841,5 +844,107 @@ describe('NovelChapterDetail', () => {
     expect(
       screen.queryByText('chapter_revisions.current'),
     ).not.toBeInTheDocument();
+  });
+
+  it('reloads the body, metadata and history after restoring a revision', async () => {
+    const revision = (id: string, number: number) => ({
+      id,
+      chapter_id: 'chapter-1',
+      revision_number: number,
+      content_hash: 'hash',
+      content_format: 'markdown',
+      word_count: 2,
+      change_summary: null,
+      source_type: 'MANUAL',
+      created_by: 'user-1',
+      gmt_created: '2026-12-22T10:00:00Z',
+    });
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Current body',
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-3',
+        content: 'Restored body',
+      });
+    mocks.listRevisions
+      .mockResolvedValueOnce({
+        items: [revision('cr-2', 2), revision('cr-1', 1)],
+        total: 2,
+        page: 1,
+        page_size: 20,
+        total_pages: 1,
+        has_next: false,
+        has_prev: false,
+      })
+      .mockResolvedValue({
+        items: [revision('cr-3', 3), revision('cr-2', 2), revision('cr-1', 1)],
+        total: 3,
+        page: 1,
+        page_size: 20,
+        total_pages: 1,
+        has_next: false,
+        has_prev: false,
+      });
+    mocks.restoreRevision.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-3',
+      revision_number: 3,
+      current_revision_id: 'cr-3',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T10:00:00Z',
+      document_sync_status: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Current body');
+    expect(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    ).toHaveLength(1);
+
+    mocks.get.mockResolvedValue({
+      ...chapter,
+      current_revision_id: 'cr-3',
+      word_count: 2,
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.restore.confirm',
+      }),
+    );
+
+    expect(await screen.findByText('Restored body')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.get.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
+    await waitFor(() =>
+      expect(mocks.listRevisions.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole('button', {
+          name: 'chapter_revisions.restore.button',
+        }),
+      ).toHaveLength(2),
+    );
+    expect(mocks.restoreRevision).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      'cr-2',
+    );
   });
 });

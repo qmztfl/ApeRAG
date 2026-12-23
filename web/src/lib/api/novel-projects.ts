@@ -161,6 +161,10 @@ export interface NovelRevisionContent {
   gmt_created: string;
 }
 
+export interface NovelChapterRevisionRestorePayload {
+  change_summary?: string;
+}
+
 export const NOVEL_REVISIONS_PAGE_SIZE = 20;
 
 const REQUEST_TIMEOUT_MS = 15000;
@@ -362,6 +366,25 @@ export async function getNovelChapterRevisionContent(
   const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
   const response = await axios.get<NovelRevisionContent>(
     `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions/${encodeURIComponent(revisionId)}/content`,
+    {
+      timeout: REQUEST_TIMEOUT_MS,
+      signal,
+    },
+  );
+  return response.data;
+}
+
+export async function restoreNovelChapterRevision(
+  projectId: string,
+  chapterId: string,
+  revisionId: string,
+  payload: NovelChapterRevisionRestorePayload = {},
+  signal?: AbortSignal,
+): Promise<NovelChapterRevisionResult> {
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || '';
+  const response = await axios.post<NovelChapterRevisionResult>(
+    `${basePath}/api/v1${novelChapterPath(projectId, chapterId)}/revisions/${encodeURIComponent(revisionId)}/restore`,
+    payload,
     {
       timeout: REQUEST_TIMEOUT_MS,
       signal,

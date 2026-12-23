@@ -201,6 +201,16 @@ export function NovelChapterDetail({
     }
   };
 
+  const handleRevisionRestored = () => {
+    // A restore creates a new current revision: refresh the metadata (current
+    // revision id), the body and the history (new RESTORE entry on page 1).
+    setEditing(false);
+    setDraft('');
+    setReloadKey((key) => key + 1);
+    setContentReloadKey((key) => key + 1);
+    setHistoryRefreshKey((key) => key + 1);
+  };
+
   const backLink = (
     <Button asChild variant="ghost" size="sm" className="w-fit">
       <Link href={`/workspace/novel/projects/${projectId}`}>
@@ -507,6 +517,7 @@ export function NovelChapterDetail({
         projectId={projectId}
         chapterId={chapterId}
         currentRevisionId={chapter.current_revision_id}
+        onRestored={handleRevisionRestored}
       />
     </div>
   );

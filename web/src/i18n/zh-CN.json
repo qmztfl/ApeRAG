@@ -1034,6 +1034,22 @@
           "not_found": "所选修订版本或其正文已不可访问。"
         }
       },
+      "restore": {
+        "button": "恢复此版本",
+        "title": "恢复版本 {number}",
+        "description": "当前正文将被替换为版本 {number} 的正文。此操作会创建一个新的恢复修订，历史版本不会被删除或修改。确定继续吗？",
+        "cancel": "取消",
+        "confirm": "确认恢复",
+        "restoring": "正在恢复…",
+        "success": "已恢复该历史版本。",
+        "error": {
+          "title": "恢复失败",
+          "description": "请稍后重试。",
+          "unauthorized": "登录状态已失效，请重新登录。",
+          "not_found": "该修订版本已不可访问。",
+          "conflict": "章节正文已被其他操作更新，请刷新后重新选择版本。"
+        }
+      },
       "fields": {
         "source": "来源",
         "word_count": "字数",

@@ -24,6 +24,7 @@ import {
   novelChaptersPath,
   novelProjectPath,
   novelProjectsPath,
+  restoreNovelChapterRevision,
   saveNovelChapterContent,
   updateNovelProject,
 } from '../novel-projects';
@@ -548,6 +549,66 @@ describe('getNovelChapterRevisionContent', () => {
 
     await expect(
       getNovelChapterRevisionContent('np-1', 'nc-1', 'cr-1'),
+    ).rejects.toBe(error);
+  });
+});
+
+describe('restoreNovelChapterRevision', () => {
+  beforeEach(() => {
+    post.mockReset();
+  });
+
+  it('posts the restore request with encoded ids', async () => {
+    const signal = new AbortController().signal;
+    post.mockResolvedValue({
+      data: {
+        chapter_id: 'nc-1',
+        revision_id: 'cr-3',
+        revision_number: 3,
+        current_revision_id: 'cr-3',
+        word_count: 2,
+        content_hash: 'hash',
+        created_by: 'user-1',
+        gmt_created: '2026-12-23T10:00:00Z',
+        document_sync_status: null,
+      },
+    });
+
+    const result = await restoreNovelChapterRevision(
+      'np-1',
+      'nc-1',
+      'cr/1',
+      { change_summary: 'Restored opening' },
+      signal,
+    );
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/revisions/cr%2F1/restore',
+      { change_summary: 'Restored opening' },
+      { timeout: 15000, signal },
+    );
+    expect(result.revision_id).toBe('cr-3');
+    expect(result.current_revision_id).toBe('cr-3');
+  });
+
+  it('sends an empty body when no payload is given', async () => {
+    post.mockResolvedValue({ data: { revision_id: 'cr-3' } });
+
+    await restoreNovelChapterRevision('np-1', 'nc-1', 'cr-1');
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/novel/projects/np-1/chapters/nc-1/revisions/cr-1/restore',
+      {},
+      { timeout: 15000, signal: undefined },
+    );
+  });
+
+  it('propagates request errors to the caller', async () => {
+    const error = new Error('boom');
+    post.mockRejectedValue(error);
+
+    await expect(
+      restoreNovelChapterRevision('np-1', 'nc-1', 'cr-1'),
     ).rejects.toBe(error);
   });
 });
