@@ -69,7 +69,11 @@ export function NovelChapterDetail({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<NovelApiErrorInfo | null>(null);
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const [refreshError, setRefreshError] = useState('');
   const saveControllerRef = useRef<AbortController | null>(null);
+  // Metadata of the chapter currently on screen; used to tell a first load from
+  // a background refresh of the same route.
+  const chapterRef = useRef<NovelChapterItem | null>(null);
 
   // A save that outlives the current route must never touch the next chapter.
   useEffect(() => {
@@ -88,6 +92,7 @@ export function NovelChapterDetail({
     setDraft('');
     setSaving(false);
     setSaveError(null);
+    setRefreshError('');
     setContent(null);
     setContentRevisionId(null);
   }, [projectId, chapterId]);
@@ -95,17 +100,37 @@ export function NovelChapterDetail({
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
+    // Refreshing the chapter that is already on screen must not flip the whole
+    // page back to its first-load skeleton.
+    const isRefresh =
+      chapterRef.current?.project_id === projectId &&
+      chapterRef.current?.id === chapterId;
 
-    setLoadStatus('loading');
+    if (!isRefresh) {
+      setLoadStatus('loading');
+    }
+    setRefreshError('');
+
     getNovelChapter(projectId, chapterId, controller.signal)
       .then((data) => {
         if (!active) return;
+        chapterRef.current = data;
         setChapter(data);
         setLoadStatus('success');
       })
       .catch((error) => {
         if (!active || controller.signal.aborted) return;
         const info = getNovelApiErrorInfo(error, errorFallback);
+        if (isRefresh) {
+          // Keep the current chapter visible, but surface that the refresh
+          // failed instead of pretending the data is up to date.
+          setRefreshError(
+            info.status === 401
+              ? t('chapter_detail.error.unauthorized')
+              : info.message,
+          );
+          return;
+        }
         if (info.status === 404) {
           setLoadStatus('not_found');
           return;
@@ -179,6 +204,18 @@ export function NovelChapterDetail({
     setReloadKey((key) => key + 1);
   };
 
+  // Single refresh entry shared by save and restore: leave the editor, then
+  // refresh metadata (silently, current revision id), the body and page 1 of
+  // the history (remounted through its key).
+  const refreshAfterMutation = () => {
+    setEditing(false);
+    setDraft('');
+    setSaveError(null);
+    setReloadKey((key) => key + 1);
+    setContentReloadKey((key) => key + 1);
+    setHistoryRefreshKey((key) => key + 1);
+  };
+
   const saveDraft = async () => {
     if (saving) return;
     const controller = new AbortController();
@@ -201,12 +238,7 @@ export function NovelChapterDetail({
       // Ignore a save that finished after switching project/chapter or unmount.
       if (controller.signal.aborted) return;
       toast.success(t('chapter_detail.content.editor.saved'));
-      setEditing(false);
-      setDraft('');
-      setReloadKey((key) => key + 1);
-      setContentReloadKey((key) => key + 1);
-      // Remount the history at page 1 so the new revision shows up first.
-      setHistoryRefreshKey((key) => key + 1);
+      refreshAfterMutation();
     } catch (error) {
       if (controller.signal.aborted) return;
       setSaveError(
@@ -228,13 +260,7 @@ export function NovelChapterDetail({
   };
 
   const handleRevisionRestored = () => {
-    // A restore creates a new current revision: refresh the metadata (current
-    // revision id), the body and the history (new RESTORE entry on page 1).
-    setEditing(false);
-    setDraft('');
-    setReloadKey((key) => key + 1);
-    setContentReloadKey((key) => key + 1);
-    setHistoryRefreshKey((key) => key + 1);
+    refreshAfterMutation();
   };
 
   const backLink = (
@@ -246,19 +272,21 @@ export function NovelChapterDetail({
     </Button>
   );
 
-  if (loadStatus === 'loading') {
-    return (
-      <div className="flex flex-col gap-4">
-        {backLink}
-        <div
-          role="status"
-          className="text-muted-foreground flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed py-24"
-        >
-          <LoaderCircle className="size-6 animate-spin" />
-          <span>{t('chapter_detail.loading')}</span>
-        </div>
+  const loadingView = (
+    <div className="flex flex-col gap-4">
+      {backLink}
+      <div
+        role="status"
+        className="text-muted-foreground flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed py-24"
+      >
+        <LoaderCircle className="size-6 animate-spin" />
+        <span>{t('chapter_detail.loading')}</span>
       </div>
-    );
+    </div>
+  );
+
+  if (loadStatus === 'loading') {
+    return loadingView;
   }
 
   if (loadStatus === 'not_found') {
@@ -301,21 +329,51 @@ export function NovelChapterDetail({
     );
   }
 
-  if (!chapter) return null;
+  // Render-time scope check: effects run after the first commit, so the stored
+  // metadata may still belong to the previous project/chapter for one frame.
+  const activeChapter =
+    chapter && chapter.project_id === projectId && chapter.id === chapterId
+      ? chapter
+      : null;
+
+  if (!activeChapter) {
+    return loadingView;
+  }
 
   return (
     <div className="flex flex-col gap-4">
       {backLink}
 
+      {refreshError ? (
+        <Alert variant="destructive">
+          <CircleAlert />
+          <AlertTitle>{t('chapter_detail.error.title')}</AlertTitle>
+          <AlertDescription className="gap-2">
+            <p className="break-words">{refreshError}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setReloadKey((key) => key + 1)}
+            >
+              <RotateCw />
+              {t('chapter_detail.error.retry')}
+            </Button>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <PageTitle className="mb-1 break-words">{chapter.title}</PageTitle>
+          <PageTitle className="mb-1 break-words">
+            {activeChapter.title}
+          </PageTitle>
           <p className="text-muted-foreground text-sm break-words">
-            {chapter.summary || t('chapters.no_summary')}
+            {activeChapter.summary || t('chapters.no_summary')}
           </p>
         </div>
-        <Badge variant={statusVariant(chapter.status)}>
-          {t(`status.${chapter.status}`)}
+        <Badge variant={statusVariant(activeChapter.status)}>
+          {t(`status.${activeChapter.status}`)}
         </Badge>
       </div>
 
@@ -331,44 +389,44 @@ export function NovelChapterDetail({
               <dt className="text-muted-foreground">
                 {t('chapters.fields.chapter_number')}
               </dt>
-              <dd>{chapter.chapter_number}</dd>
+              <dd>{activeChapter.chapter_number}</dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">{t('fields.status')}</dt>
-              <dd>{t(`status.${chapter.status}`)}</dd>
+              <dd>{t(`status.${activeChapter.status}`)}</dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">
                 {t('chapter_detail.fields.project')}
               </dt>
-              <dd className="break-all">{chapter.project_id}</dd>
+              <dd className="break-all">{activeChapter.project_id}</dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">
                 {t('chapters.fields.volume')}
               </dt>
               <dd className="break-all">
-                {chapter.volume_id || t('chapters.volume_none')}
+                {activeChapter.volume_id || t('chapters.volume_none')}
               </dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">
                 {t('chapters.fields.word_count')}
               </dt>
-              <dd>{chapter.word_count}</dd>
+              <dd>{activeChapter.word_count}</dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">
                 {t('chapter_detail.fields.sort_order')}
               </dt>
-              <dd>{chapter.sort_order}</dd>
+              <dd>{activeChapter.sort_order}</dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">
                 {t('chapter_detail.fields.current_revision_id')}
               </dt>
               <dd className="break-all">
-                {chapter.current_revision_id ||
+                {activeChapter.current_revision_id ||
                   t('chapter_detail.revision_none')}
               </dd>
             </div>
@@ -377,7 +435,7 @@ export function NovelChapterDetail({
                 {t('chapters.fields.updated_at')}
               </dt>
               <dd>
-                {format.dateTime(new Date(chapter.gmt_updated), 'medium')}
+                {format.dateTime(new Date(activeChapter.gmt_updated), 'medium')}
               </dd>
             </div>
             <div className="flex flex-col gap-1 sm:col-span-2">
@@ -385,7 +443,7 @@ export function NovelChapterDetail({
                 {t('fields.created_at')}
               </dt>
               <dd>
-                {format.dateTime(new Date(chapter.gmt_created), 'medium')}
+                {format.dateTime(new Date(activeChapter.gmt_created), 'medium')}
               </dd>
             </div>
           </dl>
@@ -542,7 +600,7 @@ export function NovelChapterDetail({
         key={`${projectId}:${chapterId}:${historyRefreshKey}`}
         projectId={projectId}
         chapterId={chapterId}
-        currentRevisionId={chapter.current_revision_id}
+        currentRevisionId={activeChapter.current_revision_id}
         onRestored={handleRevisionRestored}
       />
     </div>

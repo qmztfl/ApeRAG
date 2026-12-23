@@ -795,7 +795,9 @@ describe('NovelChapterDetail', () => {
   });
 
   it('leaves the editor when the route chapter changes', async () => {
-    mocks.get.mockResolvedValue(chapter);
+    mocks.get.mockImplementation((_projectId: string, chapterId: string) =>
+      Promise.resolve(chapterId === 'chapter-2' ? chapterB : chapter),
+    );
     mocks.getContent.mockResolvedValue({
       chapter_id: 'chapter-1',
       current_revision_id: 'cr-1',
@@ -1752,6 +1754,9 @@ describe('NovelChapterDetail', () => {
         <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
       );
       await screen.findByText('Stable body');
+      await screen.findAllByRole('button', {
+        name: 'chapter_revisions.restore.button',
+      });
       const getCalls = mocks.get.mock.calls.length;
       const contentCalls = mocks.getContent.mock.calls.length;
       const historyCalls = mocks.listRevisions.mock.calls.length;
@@ -3465,11 +3470,14 @@ describe('NovelChapterDetail', () => {
     await screen.findByText('Original body');
     openFirstRestoreDialog();
 
-    // Content resolves first, but the page keeps loading until metadata lands:
-    // the old body must not be shown next to the incoming revision.
+    // The metadata refresh is silent: the page never falls back to its first
+    // load skeleton, and the old body is never shown again. The refreshed body
+    // may already be visible before the metadata refresh lands.
     await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
     expect(screen.queryByText('Original body')).not.toBeInTheDocument();
-    expect(screen.queryByText('Restored body')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.loading'),
+    ).not.toBeInTheDocument();
 
     await act(async () => {
       resolveMetadata({
@@ -3623,5 +3631,126 @@ describe('NovelChapterDetail', () => {
       screen.queryByText('chapter_detail.content.empty'),
     ).not.toBeInTheDocument();
     expect(screen.getByText('Second chapter')).toBeInTheDocument();
+  });
+
+  it('does not render metadata whose ids do not match the route', async () => {
+    // The API answers with another chapter: the render-time scope guard must
+    // refuse it instead of showing a stale/mismatched chapter.
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-2',
+      current_revision_id: 'cr-9',
+      content: 'Body of B',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-2" />);
+
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('Opening')).not.toBeInTheDocument();
+    expect(screen.queryByText('It begins.')).not.toBeInTheDocument();
+    expect(screen.queryByText('cr-1')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'chapter_detail.loading',
+    );
+  });
+
+  it('refreshes silently after saving without a skeleton or duplicate history load', async () => {
+    let resolveMetadata: (value: NovelChapterItem) => void = () => {};
+    mocks.get.mockResolvedValueOnce(chapter).mockReturnValueOnce(
+      new Promise<NovelChapterItem>((resolve) => {
+        resolveMetadata = resolve;
+      }),
+    );
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Original body',
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Saved body',
+      });
+    mocks.listRevisions.mockResolvedValue(revisionListResponse([]));
+    mocks.saveContent.mockResolvedValue(saveResult());
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Original body');
+    expect(mocks.listRevisions).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(editButton());
+    fireEvent.change(editorInput(), { target: { value: 'Saved body' } });
+    fireEvent.click(saveButton());
+
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+
+    // Background refresh: no first-load skeleton, chapter body stays mounted
+    // and the history is remounted exactly once (page 1).
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.loading'),
+    ).not.toBeInTheDocument();
+    expect(mocks.listRevisions).toHaveBeenCalledTimes(2);
+    expect(mocks.listRevisions).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+
+    await act(async () => {
+      resolveMetadata({ ...chapter, current_revision_id: 'cr-2' });
+    });
+
+    expect(await screen.findByText('Saved body')).toBeInTheDocument();
+    expect(screen.getByText('cr-2')).toBeInTheDocument();
+    expect(mocks.listRevisions).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the chapter visible when the background refresh fails', async () => {
+    mocks.get
+      .mockResolvedValueOnce(chapter)
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'refresh boom' } },
+      })
+      .mockResolvedValueOnce(chapterB);
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Original body',
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Saved body',
+      });
+    mocks.listRevisions.mockResolvedValue(revisionListResponse([]));
+    mocks.saveContent.mockResolvedValue(saveResult());
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('Original body');
+    fireEvent.click(editButton());
+    fireEvent.change(editorInput(), { target: { value: 'Saved body' } });
+    fireEvent.click(saveButton());
+
+    expect(await screen.findByText('refresh boom')).toBeInTheDocument();
+    // The chapter itself is preserved; only the refresh failure is surfaced.
+    expect(screen.getByText('Opening')).toBeInTheDocument();
+    expect(screen.getByText('Saved body')).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.loading'),
+    ).not.toBeInTheDocument();
+
+    // Switching the route clears the failed refresh of the previous chapter.
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+    expect(await screen.findByText('Second chapter')).toBeInTheDocument();
+    expect(screen.queryByText('refresh boom')).not.toBeInTheDocument();
+    expect(screen.queryByText('Opening')).not.toBeInTheDocument();
   });
 });
