@@ -606,6 +606,38 @@ async def list_novel_chapter_revisions_view(
 
 
 @router.get(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/revisions/diff",
+    tags=["novel"],
+    summary="Diff two historical revisions of a novel chapter",
+)
+async def diff_novel_chapter_revisions_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    from_revision_id: str = Query(..., min_length=1),
+    to_revision_id: str = Query(..., min_length=1),
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    revision_service: ChapterRevisionService = Depends(get_chapter_revision_service),
+) -> Dict[str, Any]:
+    # Project scope / chapter ownership first, so a foreign or missing project
+    # or chapter keeps the usual 404 semantics.
+    await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    # Both revisions must belong to the chapter in the URL; a revision from
+    # another chapter is reported exactly like a missing one, so revision ids
+    # cannot be used to read across chapters.
+    for revision_id in (from_revision_id, to_revision_id):
+        revision = await revision_service.get_revision(revision_id, str(user.id))
+        if revision.chapter_id != chapter_id:
+            raise NovelRevisionNotFoundException(revision_id)
+
+    # The response is the service's own diff structure (old/new label, unified
+    # diff, line statistics and hunks); no duplicate DTO is defined here.
+    return await revision_service.diff_revisions(from_revision_id, to_revision_id, str(user.id))
+
+
+@router.get(
     "/novel/projects/{project_id}/chapters/{chapter_id}/revisions/{revision_id}/content",
     tags=["novel"],
     summary="Read the body of one historical chapter revision",
