@@ -22,6 +22,7 @@ from sqlalchemy import func, select
 from aperag.db.models import Role, User
 from aperag.exception_handlers import register_exception_handlers
 from aperag.novel.content_store import NovelContentStore
+from aperag.novel.diff import compute_diff
 from aperag.novel.models import ChapterRevision
 from aperag.objectstore.local import AsyncLocal, LocalConfig
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService
@@ -186,6 +187,173 @@ async def test_diff_reports_added_and_removed_lines(client, app, project_service
     assert "-remove me" in body["unified_diff"]
     assert "+add me" in body["unified_diff"]
     assert body["hunks"]
+
+
+MULTI_HUNK_OLD = "h1\nc2\nc3\nk4\nk5\nk6\nk7\nk8\nk9\nh10\nt11"
+MULTI_HUNK_NEW = "H1\nc2\nc3\nk4\nk5\nk6\nk7\nk8\nk9\nH10\nt11"
+
+
+async def _make_multi_hunk_pair(project_service, chapter_service, revision_service):
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(chapter_service, project.id)
+    first = await revision_service.save_revision(chapter.id, USER, MULTI_HUNK_OLD)
+    second = await revision_service.save_revision(chapter.id, USER, MULTI_HUNK_NEW, base_revision_id=first.id)
+    return project, chapter, first, second
+
+
+def _expected_multi_hunk_diff() -> dict:
+    return compute_diff(
+        MULTI_HUNK_OLD,
+        MULTI_HUNK_NEW,
+        old_label="revision:1",
+        new_label="revision:2",
+    ).to_dict()
+
+
+async def test_diff_returns_multiple_independent_hunks(client, app, project_service, chapter_service, revision_service):
+    project, chapter, first, second = await _make_multi_hunk_pair(project_service, chapter_service, revision_service)
+    _login(app)
+
+    response = await client.get(_diff_path(project.id, chapter.id), params=_diff_params(first.id, second.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert isinstance(body["hunks"], list)
+    assert len(body["hunks"]) == 2
+    for hunk in body["hunks"]:
+        assert set(hunk) == {"header", "lines"}
+        assert isinstance(hunk["lines"], list)
+        assert not any(line.startswith("@@") for line in hunk["lines"])
+
+    first_hunk, second_hunk = body["hunks"]
+    assert first_hunk["header"] == "@@ -1,4 +1,4 @@"
+    assert second_hunk["header"] == "@@ -7,5 +7,5 @@"
+    assert first_hunk["lines"] == ["-h1", "+H1", " c2", " c3", " k4"]
+    assert second_hunk["lines"] == [" k7", " k8", " k9", "-h10", "+H10", " t11"]
+    # The two hunks never mix their content.
+    assert "+H1" not in second_hunk["lines"]
+    assert "+H10" not in first_hunk["lines"]
+    # The API returns exactly what the underlying diff computes.
+    assert body == _expected_multi_hunk_diff()
+
+
+async def test_diff_multi_hunk_statistics_match_hunk_lines(
+    client, app, project_service, chapter_service, revision_service
+):
+    project, chapter, first, second = await _make_multi_hunk_pair(project_service, chapter_service, revision_service)
+    _login(app)
+
+    response = await client.get(_diff_path(project.id, chapter.id), params=_diff_params(first.id, second.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    added = sum(1 for hunk in body["hunks"] for line in hunk["lines"] if line.startswith("+"))
+    removed = sum(1 for hunk in body["hunks"] for line in hunk["lines"] if line.startswith("-"))
+    assert body["added_lines"] == added == 2
+    assert body["removed_lines"] == removed == 2
+
+    unified_lines = body["unified_diff"].splitlines()
+    # Counting the raw text would wrongly include the "+++"/"---" file markers,
+    # which the statistics must not do.
+    assert sum(1 for line in unified_lines if line.startswith("+")) == 3
+    assert sum(1 for line in unified_lines if line.startswith("-")) == 3
+    assert not any(line.startswith(("+++", "---")) for hunk in body["hunks"] for line in hunk["lines"])
+
+
+async def test_diff_multi_hunk_unified_text_matches_structured_hunks(
+    client, app, project_service, chapter_service, revision_service
+):
+    project, chapter, first, second = await _make_multi_hunk_pair(project_service, chapter_service, revision_service)
+    _login(app)
+
+    response = await client.get(_diff_path(project.id, chapter.id), params=_diff_params(first.id, second.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    unified_lines = body["unified_diff"].splitlines()
+    headers = [hunk["header"] for hunk in body["hunks"]]
+
+    positions = [unified_lines.index(header) for header in headers]
+    assert positions == sorted(positions)
+    for index, hunk in enumerate(body["hunks"]):
+        end = positions[index + 1] if index + 1 < len(positions) else len(unified_lines)
+        assert unified_lines[positions[index] + 1 : end] == hunk["lines"]
+    assert body["unified_diff"].startswith("--- revision:1\n+++ revision:2")
+
+
+async def test_diff_multi_hunk_labels_and_response_contract(
+    client, app, project_service, chapter_service, revision_service
+):
+    project, chapter, first, second = await _make_multi_hunk_pair(project_service, chapter_service, revision_service)
+    _login(app)
+
+    response = await client.get(_diff_path(project.id, chapter.id), params=_diff_params(first.id, second.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == EXPECTED_KEYS
+    assert body["old_label"] == f"revision:{first.revision_number}"
+    assert body["new_label"] == f"revision:{second.revision_number}"
+    assert body["changed"] is True
+    # No internal storage fields leak through the diff response.
+    assert "content_path" not in body
+    assert first.content_path not in response.text
+    assert second.content_path not in response.text
+
+
+async def test_diff_trailing_newline_keeps_current_compute_diff_semantics(
+    client, app, project_service, chapter_service, revision_service
+):
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(chapter_service, project.id)
+    first = await revision_service.save_revision(chapter.id, USER, "trailing\n")
+    second = await revision_service.save_revision(chapter.id, USER, "trailing", base_revision_id=first.id)
+    _login(app)
+
+    response = await client.get(_diff_path(project.id, chapter.id), params=_diff_params(first.id, second.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    expected = compute_diff(
+        "trailing\n",
+        "trailing",
+        old_label="revision:1",
+        new_label="revision:2",
+    ).to_dict()
+    assert body == expected
+    # Line splitting cannot see a trailing-newline-only change; only the raw
+    # body comparison flags it. This keeps the established behaviour.
+    assert body["changed"] is True
+    assert body["unified_diff"] == ""
+    assert body["added_lines"] == 0
+    assert body["removed_lines"] == 0
+    assert body["hunks"] == []
+
+
+async def test_diff_non_empty_to_empty_body_returns_one_removal(
+    client, app, project_service, chapter_service, revision_service
+):
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(chapter_service, project.id)
+    first = await revision_service.save_revision(chapter.id, USER, "now it has text")
+    second = await revision_service.save_revision(chapter.id, USER, "", base_revision_id=first.id)
+    _login(app)
+
+    response = await client.get(_diff_path(project.id, chapter.id), params=_diff_params(first.id, second.id))
+
+    assert response.status_code == 200
+    body = response.json()
+    expected = compute_diff(
+        "now it has text",
+        "",
+        old_label="revision:1",
+        new_label="revision:2",
+    ).to_dict()
+    assert body == expected
+    assert body["changed"] is True
+    assert body["added_lines"] == 0
+    assert body["removed_lines"] == 1
+    assert body["hunks"] == [{"header": "@@ -1 +0,0 @@", "lines": ["-now it has text"]}]
 
 
 async def test_diff_identical_bodies_is_unchanged(client, app, project_service, chapter_service, revision_service):
