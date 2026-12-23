@@ -3464,4 +3464,145 @@ describe('NovelChapterDetail', () => {
     expect(screen.getByText('Restored chapter')).toBeInTheDocument();
     expect(screen.queryByText('Original body')).not.toBeInTheDocument();
   });
+
+  it('keeps the metadata visible next to a separate body error', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockRejectedValue({
+      response: { status: 500, data: { message: 'body failed' } },
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+
+    expect(await screen.findByText('Opening')).toBeInTheDocument();
+    expect(screen.getByText('It begins.')).toBeInTheDocument();
+    expect(screen.getByText('cr-1')).toBeInTheDocument();
+    expect(
+      await screen.findByText('chapter_detail.content.error.title'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('body failed')).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.error.title'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows only the newest metadata error without an orphan body', async () => {
+    let metadataCalls = 0;
+    let rejectRetry: (reason?: unknown) => void = () => {};
+    mocks.get.mockImplementation(() => {
+      metadataCalls += 1;
+      if (metadataCalls === 1) {
+        return Promise.reject({
+          response: { status: 500, data: { message: 'first metadata boom' } },
+        });
+      }
+      return new Promise<NovelChapterItem>((_resolve, reject) => {
+        rejectRetry = reject;
+      });
+    });
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Orphan body',
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(await screen.findByText('first metadata boom')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'chapter_detail.error.retry' }),
+    );
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('first metadata boom')).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectRetry({
+        response: { status: 500, data: { message: 'latest metadata boom' } },
+      });
+    });
+
+    expect(await screen.findByText('latest metadata boom')).toBeInTheDocument();
+    expect(screen.queryByText('first metadata boom')).not.toBeInTheDocument();
+    expect(screen.queryByText('Orphan body')).not.toBeInTheDocument();
+    expect(screen.queryByText('cr-1')).not.toBeInTheDocument();
+  });
+
+  it('keeps the body and revision id from the same retry response', async () => {
+    mocks.get.mockResolvedValue(chapter);
+    mocks.listRevisions.mockResolvedValue(revisionListResponse([]));
+    mocks.getContent
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { message: 'body boom' } },
+      })
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-7',
+        content: 'Recovered body',
+      });
+    mocks.saveContent.mockResolvedValue(
+      saveResult({
+        revision_id: 'cr-8',
+        revision_number: 8,
+        current_revision_id: 'cr-8',
+      }),
+    );
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    expect(await screen.findByText('body boom')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_detail.content.error.retry',
+      }),
+    );
+    expect(await screen.findByText('Recovered body')).toBeInTheDocument();
+
+    // Editing right after the retry must use the revision id returned by that
+    // same response, proving the body and id are stored together.
+    fireEvent.click(editButton());
+    fireEvent.change(editorInput(), {
+      target: { value: 'Edited after retry' },
+    });
+    fireEvent.click(saveButton());
+
+    await waitFor(() =>
+      expect(mocks.saveContent).toHaveBeenCalledWith(
+        'project-1',
+        'chapter-1',
+        { content: 'Edited after retry', base_revision_id: 'cr-7' },
+        expect.any(AbortSignal),
+      ),
+    );
+  });
+
+  it('does not confuse an empty body with markdown after switching chapters', async () => {
+    mocks.get.mockImplementation((_projectId: string, chapterId: string) =>
+      Promise.resolve(chapterId === 'chapter-2' ? chapterB : chapter),
+    );
+    mocks.getContent.mockImplementation(
+      (_projectId: string, chapterId: string) =>
+        Promise.resolve({
+          chapter_id: chapterId,
+          current_revision_id: chapterId === 'chapter-2' ? 'cr-9' : 'cr-1',
+          content: chapterId === 'chapter-2' ? '# Markdown B' : '',
+        }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+
+    expect(
+      await screen.findByText('chapter_detail.content.empty'),
+    ).toBeInTheDocument();
+
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+
+    expect(await screen.findByText('Markdown B')).toBeInTheDocument();
+    expect(
+      screen.queryByText('chapter_detail.content.empty'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Second chapter')).toBeInTheDocument();
+  });
 });
