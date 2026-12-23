@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   getContent: vi.fn(),
   saveContent: vi.fn(),
   listRevisions: vi.fn(),
+  getDiff: vi.fn(),
   restoreRevision: vi.fn(),
   toastSuccess: vi.fn(),
   format: {
@@ -34,6 +35,7 @@ vi.mock('@/lib/api/novel-projects', async (importOriginal) => {
     getNovelChapterContent: mocks.getContent,
     saveNovelChapterContent: mocks.saveContent,
     listNovelChapterRevisions: mocks.listRevisions,
+    getNovelChapterRevisionDiff: mocks.getDiff,
     restoreNovelChapterRevision: mocks.restoreRevision,
   };
 });
@@ -130,6 +132,35 @@ function editorInputOrNull() {
   return screen.queryByLabelText('chapter_detail.content.editor.label');
 }
 
+function openFirstRestoreDialog() {
+  fireEvent.click(
+    screen.getAllByRole('button', {
+      name: 'chapter_revisions.restore.button',
+    })[0],
+  );
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'chapter_revisions.restore.confirm',
+    }),
+  );
+}
+
+function revisionListResponse(
+  items: NovelRevisionItem[],
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    items,
+    total: items.length,
+    page: 1,
+    page_size: 20,
+    total_pages: 1,
+    has_next: false,
+    has_prev: false,
+    ...overrides,
+  };
+}
+
 describe('NovelChapterDetail', () => {
   beforeEach(() => {
     mocks.get.mockReset();
@@ -141,6 +172,7 @@ describe('NovelChapterDetail', () => {
     });
     mocks.saveContent.mockReset();
     mocks.listRevisions.mockReset();
+    mocks.getDiff.mockReset();
     mocks.restoreRevision.mockReset();
     mocks.toastSuccess.mockReset();
     mocks.listRevisions.mockResolvedValue({
@@ -1016,11 +1048,18 @@ describe('NovelChapterDetail', () => {
     );
 
     expect(await screen.findByText('Restored body')).toBeInTheDocument();
-    await waitFor(() =>
-      expect(mocks.get.mock.calls.length).toBeGreaterThanOrEqual(2),
-    );
+    expect(screen.queryByText('Current body')).not.toBeInTheDocument();
+    expect(mocks.toastSuccess).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(2));
     await waitFor(() =>
       expect(mocks.listRevisions.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
+    expect(mocks.listRevisions).toHaveBeenCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
     );
     await waitFor(() =>
       expect(
@@ -1029,6 +1068,8 @@ describe('NovelChapterDetail', () => {
         }),
       ).toHaveLength(2),
     );
+    expect(screen.getAllByText('chapter_revisions.current')).toHaveLength(1);
+    expect(mocks.restoreRevision).toHaveBeenCalledTimes(1);
     expect(mocks.restoreRevision).toHaveBeenCalledWith(
       'project-1',
       'chapter-1',
@@ -1531,5 +1572,441 @@ describe('NovelChapterDetail', () => {
     );
     expect(screen.getByText('chapter_revisions.current')).toBeInTheDocument();
     expect(mocks.toastSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears the comparison state and reloads page 1 after a restore', async () => {
+    const revisions = [
+      revisionItem({
+        id: 'cr-3',
+        revision_number: 3,
+        change_summary: 'Newest',
+      }),
+      revisionItem({
+        id: 'cr-2',
+        revision_number: 2,
+        change_summary: 'Middle',
+      }),
+      revisionItem({
+        id: 'cr-1',
+        revision_number: 1,
+        change_summary: 'Oldest',
+      }),
+    ];
+    mocks.get.mockResolvedValue(chapter);
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-1',
+      content: 'Current body',
+    });
+    mocks.listRevisions.mockResolvedValue(revisionListResponse(revisions));
+    mocks.getDiff.mockResolvedValue({
+      old_label: 'revision:3',
+      new_label: 'revision:2',
+      unified_diff: '',
+      added_lines: 1,
+      removed_lines: 1,
+      changed: true,
+      hunks: [
+        {
+          header: '@@ -1 +1 @@',
+          lines: ['-stale diff line', '+stale diff line 2'],
+        },
+      ],
+    });
+    mocks.restoreRevision.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-4',
+      revision_number: 4,
+      current_revision_id: 'cr-4',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T10:00:00Z',
+      document_sync_status: null,
+    });
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Current body');
+
+    // Enter comparison mode and pick two revisions.
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'chapter_revisions.compare.button',
+      }),
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    fireEvent.click(
+      screen.getAllByRole('button', {
+        name: 'chapter_revisions.compare.select',
+      })[0],
+    );
+    expect(await screen.findByText('stale diff line')).toBeInTheDocument();
+
+    mocks.get.mockResolvedValue({ ...chapter, current_revision_id: 'cr-4' });
+    mocks.getContent.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      current_revision_id: 'cr-4',
+      content: 'Restored body',
+    });
+    mocks.listRevisions.mockResolvedValue(
+      revisionListResponse([
+        revisionItem({
+          id: 'cr-4',
+          revision_number: 4,
+          change_summary: 'Restored',
+        }),
+        ...revisions,
+      ]),
+    );
+
+    openFirstRestoreDialog();
+
+    expect(await screen.findByText('Restored body')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.queryByText('chapter_revisions.compare.title'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText('stale diff line')).not.toBeInTheDocument();
+    expect(screen.queryByText('@@ -1 +1 @@')).not.toBeInTheDocument();
+    expect(mocks.getDiff).toHaveBeenCalledTimes(1);
+    expect(mocks.listRevisions).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+    expect(mocks.restoreRevision).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the body and data untouched when a restore fails', async () => {
+    const cases = [
+      {
+        status: 409,
+        data: { error_code: 'NOVEL_CONCURRENT_MODIFICATION' },
+        text: 'chapter_revisions.restore.error.conflict',
+      },
+      {
+        status: 401,
+        data: { detail: 'Unauthorized' },
+        text: 'chapter_revisions.restore.error.unauthorized',
+      },
+      {
+        status: 404,
+        data: { error_code: 'NOVEL_REVISION_NOT_FOUND' },
+        text: 'chapter_revisions.restore.error.not_found',
+      },
+      {
+        status: 500,
+        data: { message: 'restore exploded' },
+        text: 'restore exploded',
+      },
+    ];
+
+    for (const testCase of cases) {
+      mocks.get.mockReset();
+      mocks.getContent.mockReset();
+      mocks.listRevisions.mockReset();
+      mocks.restoreRevision.mockReset();
+      mocks.toastSuccess.mockReset();
+      mocks.get.mockResolvedValue(chapter);
+      mocks.getContent.mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-1',
+        content: 'Stable body',
+      });
+      mocks.listRevisions.mockResolvedValue(
+        revisionListResponse([
+          revisionItem({ id: 'cr-2', revision_number: 2 }),
+          revisionItem({ id: 'cr-1', revision_number: 1 }),
+        ]),
+      );
+      mocks.restoreRevision.mockRejectedValue({
+        response: { status: testCase.status, data: testCase.data },
+      });
+
+      const { unmount } = render(
+        <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+      );
+      await screen.findByText('Stable body');
+      const getCalls = mocks.get.mock.calls.length;
+      const contentCalls = mocks.getContent.mock.calls.length;
+      const historyCalls = mocks.listRevisions.mock.calls.length;
+
+      openFirstRestoreDialog();
+
+      expect(await screen.findByText(testCase.text)).toBeInTheDocument();
+      expect(
+        screen.getByText('chapter_revisions.restore.title'),
+      ).toBeInTheDocument();
+      expect(screen.getByText('Stable body')).toBeInTheDocument();
+      expect(mocks.get).toHaveBeenCalledTimes(getCalls);
+      expect(mocks.getContent).toHaveBeenCalledTimes(contentCalls);
+      expect(mocks.listRevisions).toHaveBeenCalledTimes(historyCalls);
+      expect(mocks.toastSuccess).not.toHaveBeenCalled();
+      expect(mocks.restoreRevision).toHaveBeenCalledTimes(1);
+      // The dialog stays open so the user can retry.
+      expect(
+        screen.getByRole('button', {
+          name: 'chapter_revisions.restore.confirm',
+        }),
+      ).not.toBeDisabled();
+      unmount();
+    }
+  });
+
+  it('ignores a restore that succeeds after switching chapters', async () => {
+    mocks.get.mockImplementation((_projectId: string, chapterId: string) =>
+      Promise.resolve(chapterId === 'chapter-2' ? chapterB : chapter),
+    );
+    mocks.getContent.mockImplementation(
+      (_projectId: string, chapterId: string) =>
+        Promise.resolve({
+          chapter_id: chapterId,
+          current_revision_id: chapterId === 'chapter-2' ? 'cr-9' : 'cr-1',
+          content: chapterId === 'chapter-2' ? 'Body of B' : 'Body of A',
+        }),
+    );
+    mocks.listRevisions.mockResolvedValue(
+      revisionListResponse([
+        revisionItem({ id: 'cr-2', revision_number: 2 }),
+        revisionItem({ id: 'cr-1', revision_number: 1 }),
+      ]),
+    );
+    let resolveRestore: (value: {
+      chapter_id: string;
+      revision_id: string;
+      revision_number: number;
+      current_revision_id: string;
+      word_count: number;
+      content_hash: string;
+      created_by: string;
+      gmt_created: string;
+      document_sync_status: null;
+    }) => void = () => {};
+    mocks.restoreRevision.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRestore = resolve;
+      }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('Body of A');
+    openFirstRestoreDialog();
+    await waitFor(() => expect(mocks.restoreRevision).toHaveBeenCalledTimes(1));
+    const restoreSignal = mocks.restoreRevision.mock.calls[0][4] as AbortSignal;
+
+    rerender(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-2" />,
+    );
+    await screen.findByText('Body of B');
+    await screen.findAllByText('chapter_revisions.revision');
+    await waitFor(() => expect(restoreSignal.aborted).toBe(true));
+    const getCalls = mocks.get.mock.calls.length;
+    const contentCalls = mocks.getContent.mock.calls.length;
+    const historyCalls = mocks.listRevisions.mock.calls.length;
+
+    await act(async () => {
+      resolveRestore({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-5',
+        revision_number: 5,
+        current_revision_id: 'cr-5',
+        word_count: 2,
+        content_hash: 'hash',
+        created_by: 'user-1',
+        gmt_created: '2026-12-23T12:00:00Z',
+        document_sync_status: null,
+      });
+    });
+
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(getCalls);
+    expect(mocks.getContent).toHaveBeenCalledTimes(contentCalls);
+    expect(mocks.listRevisions).toHaveBeenCalledTimes(historyCalls);
+    expect(screen.getByText('Body of B')).toBeInTheDocument();
+    expect(screen.queryByText('Body of A')).not.toBeInTheDocument();
+  });
+
+  it('ignores a restore from another project with the same chapter id', async () => {
+    mocks.get.mockImplementation((projectId: string) =>
+      Promise.resolve(
+        projectId === 'project-2'
+          ? { ...chapter, project_id: 'project-2', current_revision_id: 'cr-9' }
+          : chapter,
+      ),
+    );
+    mocks.getContent.mockImplementation((projectId: string) =>
+      Promise.resolve({
+        chapter_id: 'chapter-1',
+        current_revision_id: projectId === 'project-2' ? 'cr-9' : 'cr-1',
+        content:
+          projectId === 'project-2' ? 'New project body' : 'Old project body',
+      }),
+    );
+    mocks.listRevisions.mockResolvedValue(
+      revisionListResponse([
+        revisionItem({ id: 'cr-2', revision_number: 2 }),
+        revisionItem({ id: 'cr-1', revision_number: 1 }),
+      ]),
+    );
+    let resolveRestore: (value: unknown) => void = () => {};
+    mocks.restoreRevision.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRestore = resolve;
+      }),
+    );
+
+    const { rerender } = render(
+      <NovelChapterDetail projectId="project-1" chapterId="chapter-1" />,
+    );
+    await screen.findByText('Old project body');
+    openFirstRestoreDialog();
+    await waitFor(() => expect(mocks.restoreRevision).toHaveBeenCalledTimes(1));
+    const restoreSignal = mocks.restoreRevision.mock.calls[0][4] as AbortSignal;
+
+    rerender(
+      <NovelChapterDetail projectId="project-2" chapterId="chapter-1" />,
+    );
+    await screen.findByText('New project body');
+    await screen.findAllByText('chapter_revisions.revision');
+    await waitFor(() => expect(restoreSignal.aborted).toBe(true));
+    const getCalls = mocks.get.mock.calls.length;
+    const contentCalls = mocks.getContent.mock.calls.length;
+    const historyCalls = mocks.listRevisions.mock.calls.length;
+
+    await act(async () => {
+      resolveRestore({
+        chapter_id: 'chapter-1',
+        revision_id: 'cr-10',
+        revision_number: 10,
+        current_revision_id: 'cr-10',
+        word_count: 2,
+        content_hash: 'hash',
+        created_by: 'user-1',
+        gmt_created: '2026-12-23T12:00:00Z',
+        document_sync_status: null,
+      });
+    });
+
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(getCalls);
+    expect(mocks.getContent).toHaveBeenCalledTimes(contentCalls);
+    expect(mocks.listRevisions).toHaveBeenCalledTimes(historyCalls);
+    expect(screen.getByText('New project body')).toBeInTheDocument();
+  });
+
+  it('saves against the restored revision and keeps refreshing afterwards', async () => {
+    mocks.get
+      .mockResolvedValueOnce({ ...chapter, current_revision_id: 'cr-2' })
+      .mockResolvedValueOnce({ ...chapter, current_revision_id: 'cr-3' })
+      .mockResolvedValue({ ...chapter, current_revision_id: 'cr-4' });
+    mocks.getContent
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-2',
+        content: 'Current body',
+      })
+      .mockResolvedValueOnce({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-3',
+        content: 'Restored body',
+      })
+      .mockResolvedValue({
+        chapter_id: 'chapter-1',
+        current_revision_id: 'cr-4',
+        content: 'Saved after restore',
+      });
+    mocks.listRevisions
+      .mockResolvedValueOnce(
+        revisionListResponse([
+          revisionItem({ id: 'cr-2', revision_number: 2 }),
+          revisionItem({ id: 'cr-1', revision_number: 1 }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        revisionListResponse([
+          revisionItem({
+            id: 'cr-3',
+            revision_number: 3,
+            change_summary: 'Restored',
+          }),
+          revisionItem({ id: 'cr-2', revision_number: 2 }),
+          revisionItem({ id: 'cr-1', revision_number: 1 }),
+        ]),
+      )
+      .mockResolvedValue(
+        revisionListResponse([
+          revisionItem({
+            id: 'cr-4',
+            revision_number: 4,
+            change_summary: 'Post restore save',
+          }),
+          revisionItem({
+            id: 'cr-3',
+            revision_number: 3,
+            change_summary: 'Restored',
+          }),
+          revisionItem({ id: 'cr-2', revision_number: 2 }),
+        ]),
+      );
+    mocks.restoreRevision.mockResolvedValue({
+      chapter_id: 'chapter-1',
+      revision_id: 'cr-3',
+      revision_number: 3,
+      current_revision_id: 'cr-3',
+      word_count: 2,
+      content_hash: 'hash',
+      created_by: 'user-1',
+      gmt_created: '2026-12-23T10:00:00Z',
+      document_sync_status: null,
+    });
+    mocks.saveContent.mockResolvedValue(
+      saveResult({
+        revision_id: 'cr-4',
+        revision_number: 4,
+        current_revision_id: 'cr-4',
+      }),
+    );
+
+    render(<NovelChapterDetail projectId="project-1" chapterId="chapter-1" />);
+    await screen.findByText('Current body');
+    openFirstRestoreDialog();
+
+    expect(await screen.findByText('Restored body')).toBeInTheDocument();
+
+    fireEvent.click(editButton());
+    fireEvent.change(editorInput(), {
+      target: { value: 'Edited after restore' },
+    });
+    fireEvent.click(saveButton());
+
+    await waitFor(() =>
+      expect(mocks.saveContent).toHaveBeenCalledWith(
+        'project-1',
+        'chapter-1',
+        { content: 'Edited after restore', base_revision_id: 'cr-3' },
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(await screen.findByText('Saved after restore')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(mocks.getContent).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(screen.getByText('Post restore save')).toBeInTheDocument(),
+    );
+    expect(mocks.listRevisions).toHaveBeenLastCalledWith(
+      'project-1',
+      'chapter-1',
+      { page: 1, page_size: 20 },
+      expect.any(AbortSignal),
+    );
+    expect(mocks.toastSuccess).toHaveBeenCalledTimes(2);
   });
 });
