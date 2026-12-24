@@ -59,6 +59,10 @@ from aperag.service.novel_knowledge_candidate_query_service import (
     RelationshipCandidateItem,
     novel_knowledge_candidate_query_service,
 )
+from aperag.service.novel_knowledge_extraction_run_service import (
+    NovelKnowledgeExtractionRunService,
+    novel_knowledge_extraction_run_service,
+)
 from aperag.service.novel_knowledge_review_service import (
     NovelKnowledgeReviewService,
     novel_knowledge_review_service,
@@ -1400,3 +1404,220 @@ async def review_relationship_candidate_view(
         row_version=relationship.row_version,
         decision=payload.decision.value,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Knowledge extraction runs (M2.7.2)
+# --------------------------------------------------------------------------- #
+class ChapterKnowledgeExtractionRequest(BaseModel):
+    """Single-chapter extraction request; defaults to the current revision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    revision_id: Optional[str] = Field(None, max_length=24)
+    prompt_version: Optional[str] = Field(None, max_length=32)
+
+
+class ProjectKnowledgeExtractionRequest(BaseModel):
+    """Bounded project-wide extraction request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chapter_ids: Optional[list[str]] = None
+    limit: Optional[int] = Field(None, ge=1)
+    prompt_version: Optional[str] = Field(None, max_length=32)
+
+
+class ExtractionRunItem(BaseModel):
+    """Observable state of one extraction run.
+
+    Deliberately excludes the worker lease and every credential: the model /
+    provider snapshots are persisted without API keys, secrets or base URLs.
+    """
+
+    id: str
+    project_id: str
+    chapter_id: str
+    revision_id: str
+    status: str
+    attempt: int
+    max_attempts: int
+    prompt_version: str
+    model_snapshot: Optional[Dict[str, Any]] = None
+    provider_snapshot: Optional[Dict[str, Any]] = None
+    result_counts: Optional[Dict[str, Any]] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    created_by: Optional[str] = None
+    gmt_created: datetime
+    gmt_updated: datetime
+
+
+class ChapterKnowledgeExtractionResult(BaseModel):
+    run: ExtractionRunItem
+    created: bool
+
+
+class ProjectKnowledgeExtractionSkipItem(BaseModel):
+    chapter_id: str
+    revision_id: Optional[str] = None
+    reason: str
+
+
+class ProjectKnowledgeExtractionResult(BaseModel):
+    items: list[ExtractionRunItem]
+    skipped: list[ProjectKnowledgeExtractionSkipItem]
+    requested: int
+    limit: int
+    limited: bool
+    created: int
+    reused: int
+
+
+class ExtractionRunListResult(BaseModel):
+    items: list[ExtractionRunItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+def get_extraction_run_service() -> NovelKnowledgeExtractionRunService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return novel_knowledge_extraction_run_service
+
+
+def _extraction_run_item(run) -> ExtractionRunItem:
+    return ExtractionRunItem(
+        id=run.id,
+        project_id=run.project_id,
+        chapter_id=run.chapter_id,
+        revision_id=run.revision_id,
+        status=_enum_value(run.status),
+        attempt=run.attempt,
+        max_attempts=run.max_attempts,
+        prompt_version=run.prompt_version,
+        model_snapshot=run.model_snapshot,
+        provider_snapshot=run.provider_snapshot,
+        result_counts=run.result_counts,
+        error_code=run.error_code,
+        error_message=run.error_message,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+        created_by=run.created_by,
+        gmt_created=run.gmt_created,
+        gmt_updated=run.gmt_updated,
+    )
+
+
+@router.post(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/knowledge/extract",
+    tags=["novel"],
+    summary="Queue knowledge extraction for one chapter revision",
+)
+async def extract_novel_chapter_knowledge_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    payload: Optional[ChapterKnowledgeExtractionRequest] = None,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeExtractionRunService = Depends(get_extraction_run_service),
+) -> ChapterKnowledgeExtractionResult:
+    result = await service.request_chapter_extraction(
+        project_id,
+        chapter_id,
+        str(user.id),
+        revision_id=payload.revision_id if payload else None,
+        prompt_version=payload.prompt_version if payload else None,
+    )
+    return ChapterKnowledgeExtractionResult(run=_extraction_run_item(result.run), created=result.created)
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/extract",
+    tags=["novel"],
+    summary="Queue knowledge extraction for the chapters of a project",
+)
+async def extract_novel_project_knowledge_view(
+    request: Request,
+    project_id: str,
+    payload: Optional[ProjectKnowledgeExtractionRequest] = None,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeExtractionRunService = Depends(get_extraction_run_service),
+) -> ProjectKnowledgeExtractionResult:
+    result = await service.request_project_extraction(
+        project_id,
+        str(user.id),
+        chapter_ids=payload.chapter_ids if payload else None,
+        limit=payload.limit if payload else None,
+        prompt_version=payload.prompt_version if payload else None,
+    )
+    return ProjectKnowledgeExtractionResult(
+        items=[_extraction_run_item(run) for run in result.runs],
+        skipped=[
+            ProjectKnowledgeExtractionSkipItem(
+                chapter_id=skip.chapter_id, revision_id=skip.revision_id, reason=skip.reason
+            )
+            for skip in result.skipped
+        ],
+        requested=result.requested,
+        limit=result.limit,
+        limited=result.limited,
+        created=result.created,
+        reused=result.reused,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/runs",
+    tags=["novel"],
+    summary="List novel knowledge extraction runs of a project",
+)
+async def list_novel_extraction_runs_view(
+    request: Request,
+    project_id: str,
+    chapter_id: Optional[str] = Query(None, description="Only runs of this chapter"),
+    status: Optional[str] = Query(None, description="PENDING / RUNNING / SUCCEEDED / FAILED / CANCELLED"),
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeExtractionRunService = Depends(get_extraction_run_service),
+) -> ExtractionRunListResult:
+    result = await service.list_runs(
+        project_id,
+        str(user.id),
+        chapter_id=chapter_id,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    total_pages = (result.total + result.page_size - 1) // result.page_size if result.total else 0
+    return ExtractionRunListResult(
+        items=[_extraction_run_item(run) for run in result.runs],
+        total=result.total,
+        page=result.page,
+        page_size=result.page_size,
+        total_pages=total_pages,
+        has_next=result.page < total_pages,
+        has_prev=result.page > 1,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/runs/{run_id}",
+    tags=["novel"],
+    summary="Read one novel knowledge extraction run",
+)
+async def get_novel_extraction_run_view(
+    request: Request,
+    project_id: str,
+    run_id: str,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeExtractionRunService = Depends(get_extraction_run_service),
+) -> ExtractionRunItem:
+    run = await service.get_run(project_id, run_id, str(user.id))
+    return _extraction_run_item(run)

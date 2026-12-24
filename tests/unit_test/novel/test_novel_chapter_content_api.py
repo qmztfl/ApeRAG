@@ -75,9 +75,7 @@ def app(novel_session, revision_service):
     application = FastAPI()
     register_exception_handlers(application)
     application.include_router(novel_router, prefix="/api/v1")
-    application.dependency_overrides[get_novel_chapter_service] = lambda: NovelChapterService(
-        session=novel_session
-    )
+    application.dependency_overrides[get_novel_chapter_service] = lambda: NovelChapterService(session=novel_session)
     application.dependency_overrides[get_chapter_revision_service] = lambda: revision_service
     yield application
     application.dependency_overrides.clear()
@@ -126,9 +124,7 @@ async def _make_chapter(chapter_service, project_id, user_id=USER, title="Chapte
 # --------------------------------------------------------------------------- #
 # Content read
 # --------------------------------------------------------------------------- #
-async def test_read_current_content(
-    client, app, project_service, chapter_service, revision_service
-):
+async def test_read_current_content(client, app, project_service, chapter_service, revision_service):
     project = await _make_project(project_service)
     chapter = await _make_chapter(chapter_service, project.id)
     revision = await revision_service.save_revision(chapter.id, USER, "Hello **world**")
@@ -147,9 +143,7 @@ async def test_read_current_content(
     assert set(response.json()) == {"chapter_id", "current_revision_id", "content"}
 
 
-async def test_read_chapter_without_revision_returns_empty_content(
-    client, app, project_service, chapter_service
-):
+async def test_read_chapter_without_revision_returns_empty_content(client, app, project_service, chapter_service):
     project = await _make_project(project_service)
     chapter = await _make_chapter(chapter_service, project.id)
     _login(app)
@@ -164,9 +158,7 @@ async def test_read_chapter_without_revision_returns_empty_content(
     }
 
 
-async def test_read_content_requires_authentication(
-    client, project_service, chapter_service, revision_service
-):
+async def test_read_content_requires_authentication(client, project_service, chapter_service, revision_service):
     project = await _make_project(project_service)
     chapter = await _make_chapter(chapter_service, project.id)
     await revision_service.save_revision(chapter.id, USER, "Secret")
@@ -176,9 +168,7 @@ async def test_read_content_requires_authentication(
     assert response.status_code == 401
 
 
-async def test_read_content_rejects_non_owner(
-    client, app, project_service, chapter_service, revision_service
-):
+async def test_read_content_rejects_non_owner(client, app, project_service, chapter_service, revision_service):
     foreign = await _make_project(project_service, user_id=OTHER_USER, title="Foreign")
     chapter = await _make_chapter(chapter_service, foreign.id, user_id=OTHER_USER)
     await revision_service.save_revision(chapter.id, OTHER_USER, "Secret")
@@ -276,11 +266,7 @@ async def test_read_content_returns_current_revision_not_history(
     assert body["content"] != "Draft one"
     assert body["current_revision_id"] != first.id
 
-    stored = (
-        (await novel_session.execute(select(NovelChapter).where(NovelChapter.id == chapter.id)))
-        .scalars()
-        .first()
-    )
+    stored = (await novel_session.execute(select(NovelChapter).where(NovelChapter.id == chapter.id))).scalars().first()
     assert body["current_revision_id"] == stored.current_revision_id
 
 
@@ -309,9 +295,7 @@ async def test_read_content_ignores_client_supplied_user_id(
     await revision_service.save_revision(chapter.id, USER, "Hello")
     _login(app)
 
-    response = await client.get(
-        _content_path(project.id, chapter.id), params={"user_id": OTHER_USER}
-    )
+    response = await client.get(_content_path(project.id, chapter.id), params={"user_id": OTHER_USER})
 
     assert response.status_code == 200
     assert response.json()["content"] == "Hello"

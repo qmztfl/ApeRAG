@@ -22,6 +22,7 @@ mocked; the review flow itself is never mocked.
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from aperag.db.ops import AsyncDatabaseOps
 from aperag.exceptions import (
@@ -44,7 +45,9 @@ from aperag.novel.knowledge_models import (
     NovelEntityEvidence,
     NovelEntityType,
     NovelEvidence,
+    NovelKnowledgeReviewLog,
     NovelRelationship,
+    ReviewLogDecision,
 )
 from aperag.novel.models import ChapterRevision, RevisionSourceType
 from aperag.service.novel_chapter_service import NovelChapterService
@@ -57,6 +60,7 @@ from aperag.service.novel_knowledge_review_service import (
 )
 from aperag.service.novel_project_service import NovelProjectService
 from aperag.service.novel_relationship_service import NovelRelationshipService
+from aperag.utils.utils import utc_now
 
 USER = "user1"
 OTHER_USER = "user2"
@@ -822,3 +826,188 @@ async def test_evidence_validity_is_untouched_by_reject(
     refreshed = await _refresh(novel_session, NovelEvidence, evidence.id)
     assert refreshed.validity_status == EvidenceValidityStatus.VALID
     assert refreshed.gmt_deleted is None
+
+
+# --------------------------------------------------------------------------- #
+# 16. Immutable review log (M2.7.2)
+# --------------------------------------------------------------------------- #
+async def _logs(novel_session):
+    result = await novel_session.execute(
+        select(NovelKnowledgeReviewLog).order_by(NovelKnowledgeReviewLog.gmt_created.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def test_entity_confirm_writes_review_log(
+    novel_session, review_service, entity_service, evidence_service, context
+):
+    project, chapter, revision = context
+    entity = await _make_entity(entity_service, project.id, "张三")
+    version_before = entity.row_version
+    evidence = await _make_evidence(evidence_service, project.id, chapter.id, revision.id, QUOTE_A)
+    await evidence_service.link_entity_evidence(project.id, USER, entity_id=entity.id, evidence_id=evidence.id)
+
+    reviewed = await review_service.review_entity(
+        entity.id,
+        USER,
+        decision="CONFIRM",
+        changes={"name": "张三丰", "description": "武当宗师"},
+        review_note="对白明确",
+    )
+
+    logs = await _logs(novel_session)
+    assert len(logs) == 1
+    log = logs[0]
+    assert log.project_id == project.id
+    assert log.entity_id == entity.id
+    assert log.alias_id is None and log.relationship_id is None
+    assert log.decision == ReviewLogDecision.CONFIRM
+    assert log.reviewed_by == USER
+    assert log.reviewed_at is not None
+    assert log.note == "对白明确"
+    assert log.row_version_before == version_before
+    assert log.row_version_after == reviewed.row_version == version_before + 1
+    # Full before/after snapshots, including the applied field changes.
+    assert log.before_snapshot["name"] == "张三"
+    assert log.before_snapshot["review_status"] == "CANDIDATE"
+    assert log.before_snapshot["row_version"] == version_before
+    assert log.after_snapshot["name"] == "张三丰"
+    assert log.after_snapshot["description"] == "武当宗师"
+    assert log.after_snapshot["review_status"] == "CONFIRMED"
+    assert log.after_snapshot["row_version"] == version_before + 1
+
+
+async def test_entity_reject_writes_review_log(novel_session, review_service, entity_service, context):
+    project, chapter, revision = context
+    entity = await _make_entity(entity_service, project.id, "路人甲")
+
+    await review_service.review_entity(entity.id, USER, decision="REJECT", review_note="非主要人物")
+
+    logs = await _logs(novel_session)
+    assert len(logs) == 1
+    assert logs[0].decision == ReviewLogDecision.REJECT
+    assert logs[0].note == "非主要人物"
+    assert logs[0].after_snapshot["review_status"] == "REJECTED"
+
+
+async def test_alias_confirm_and_reject_write_review_logs(
+    novel_session, review_service, entity_service, alias_service, evidence_service, context
+):
+    project, chapter, revision = context
+    entity = await _make_entity(entity_service, project.id, "张三")
+    confirmed_alias = await _make_alias(alias_service, project.id, entity.id, "三哥")
+    rejected_alias = await _make_alias(alias_service, project.id, entity.id, "四儿")
+    evidence = await _make_evidence(evidence_service, project.id, chapter.id, revision.id, QUOTE_A)
+    await evidence_service.link_entity_evidence(project.id, USER, entity_id=entity.id, evidence_id=evidence.id)
+    await evidence_service.link_alias_evidence(project.id, USER, alias_id=confirmed_alias.id, evidence_id=evidence.id)
+    await review_service.review_entity(entity.id, USER, decision="CONFIRM")
+
+    await review_service.review_alias(confirmed_alias.id, USER, decision="CONFIRM")
+    await review_service.review_alias(rejected_alias.id, USER, decision="REJECT")
+
+    logs = await _logs(novel_session)
+    # One entity log + two alias logs.
+    alias_logs = [log for log in logs if log.alias_id is not None]
+    assert {log.alias_id for log in alias_logs} == {confirmed_alias.id, rejected_alias.id}
+    assert {log.decision for log in alias_logs} == {ReviewLogDecision.CONFIRM, ReviewLogDecision.REJECT}
+    confirm_log = next(log for log in alias_logs if log.alias_id == confirmed_alias.id)
+    assert confirm_log.entity_id is None and confirm_log.relationship_id is None
+    assert confirm_log.after_snapshot["review_status"] == "CONFIRMED"
+    assert confirm_log.row_version_after == confirm_log.row_version_before + 1
+
+
+async def test_relationship_confirm_and_reject_write_review_logs(
+    novel_session, review_service, entity_service, relationship_service, evidence_service, context
+):
+    project, chapter, revision = context
+    source = await _make_entity(entity_service, project.id, "张三")
+    target = await _make_entity(entity_service, project.id, "李四")
+    confirmed = await _make_relationship(
+        relationship_service, project.id, chapter.id, revision.id, source.id, target.id
+    )
+    rejected = await _make_relationship(relationship_service, project.id, chapter.id, revision.id, target.id, source.id)
+    evidence = await _make_evidence(evidence_service, project.id, chapter.id, revision.id, QUOTE_B)
+    await evidence_service.link_relationship_evidence(
+        project.id, USER, relationship_id=confirmed.id, evidence_id=evidence.id
+    )
+    for entity in (source, target):
+        entity_evidence = await _make_evidence(evidence_service, project.id, chapter.id, revision.id, QUOTE_A)
+        await evidence_service.link_entity_evidence(
+            project.id, USER, entity_id=entity.id, evidence_id=entity_evidence.id
+        )
+        await review_service.review_entity(entity.id, USER, decision="CONFIRM")
+
+    await review_service.review_relationship(confirmed.id, USER, decision="CONFIRM")
+    await review_service.review_relationship(rejected.id, USER, decision="REJECT")
+
+    logs = await _logs(novel_session)
+    relationship_logs = [log for log in logs if log.relationship_id is not None]
+    assert {log.relationship_id for log in relationship_logs} == {confirmed.id, rejected.id}
+    assert {log.decision for log in relationship_logs} == {ReviewLogDecision.CONFIRM, ReviewLogDecision.REJECT}
+
+
+async def test_failed_reviews_write_no_log(novel_session, review_service, entity_service, evidence_service, context):
+    project, chapter, revision = context
+    entity = await _make_entity(entity_service, project.id, "张三")
+    version = entity.row_version
+
+    # 1. Evidence gating rejects the confirm before any write.
+    with pytest.raises(NovelInvalidOperationException):
+        await review_service.review_entity(entity.id, USER, decision="CONFIRM")
+    # 2. A losing compare-and-swap is rejected.
+    evidence = await _make_evidence(evidence_service, project.id, chapter.id, revision.id, QUOTE_A)
+    await evidence_service.link_entity_evidence(project.id, USER, entity_id=entity.id, evidence_id=evidence.id)
+    await review_service.review_entity(entity.id, USER, decision="CONFIRM")
+    with pytest.raises(NovelReviewConflictException):
+        await review_service.review_entity(entity.id, USER, decision="REJECT", expected_row_version=version)
+
+    logs = await _logs(novel_session)
+    assert len(logs) == 1, "only the successful review may log"
+    assert logs[0].decision == ReviewLogDecision.CONFIRM
+
+
+async def test_review_log_is_append_only(novel_session, review_service, entity_service, evidence_service, context):
+    project, chapter, revision = context
+    entity = await _make_entity(entity_service, project.id, "张三")
+    evidence = await _make_evidence(evidence_service, project.id, chapter.id, revision.id, QUOTE_A)
+    await evidence_service.link_entity_evidence(project.id, USER, entity_id=entity.id, evidence_id=evidence.id)
+    await review_service.review_entity(entity.id, USER, decision="CONFIRM")
+
+    log = (await _logs(novel_session))[0]
+    # No soft-delete / update columns: the row cannot be modified in place.
+    assert not hasattr(log, "gmt_deleted")
+    assert not hasattr(log, "gmt_updated")
+    columns = set(NovelKnowledgeReviewLog.__table__.c.keys())
+    assert "gmt_deleted" not in columns
+    # No business path updates or deletes the log.
+    assert not hasattr(AsyncDatabaseOps, "update_novel_review_log")
+    assert not hasattr(AsyncDatabaseOps, "delete_novel_review_log")
+    assert len(await _logs(novel_session)) == 1
+
+
+async def test_review_log_check_constraint_requires_exactly_one_target(novel_session, context):
+    project, _chapter, _revision = context
+    session = novel_session
+    invalid_rows = [
+        NovelKnowledgeReviewLog(
+            project_id=project.id,
+            decision=ReviewLogDecision.CONFIRM,
+            row_version_before=1,
+            row_version_after=2,
+            reviewed_at=utc_now(),
+        ),
+        NovelKnowledgeReviewLog(
+            project_id=project.id,
+            entity_id="ne-missing",
+            alias_id="nea-missing",
+            decision=ReviewLogDecision.CONFIRM,
+            row_version_before=1,
+            row_version_after=2,
+            reviewed_at=utc_now(),
+        ),
+    ]
+    for row in invalid_rows:
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                session.add(row)
+                await session.flush()

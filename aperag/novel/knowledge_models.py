@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Novel knowledge-domain ORM models (M2.2).
+"""Novel knowledge-domain ORM models (M2.2, extended in M2.7.2).
 
-The nine tables defined here implement the knowledge layer that sits on top of
-the M1 novel models (:mod:`aperag.novel.models`): entities, aliases,
+The tables defined here implement the knowledge layer that sits on top of the
+M1 novel models (:mod:`aperag.novel.models`): entities, aliases,
 relationships, evidence, the three evidence link tables, the append-only merge
-log and the invalidation-job compensation table.
+log, the invalidation-job compensation table, and (M2.7.2) the extraction-run
+state table plus the append-only review log.
 
 Specification source (single source of truth):
 ``docs/zh-CN/design/novel_knowledge_model_design.md`` (§3 fields, §4 foreign
@@ -130,6 +131,30 @@ class InvalidationJobStatus(str, Enum):
     RUNNING = "RUNNING"
     DONE = "DONE"
     FAILED = "FAILED"
+
+
+class ExtractionRunStatus(str, Enum):
+    """Lifecycle of one persisted knowledge-extraction run (M2.7.2).
+
+    Only ``PENDING`` and ``RUNNING`` are *active* (a revision may have at most
+    one active run, enforced by the partial unique index). ``SUCCEEDED`` and
+    ``CANCELLED`` are terminal; ``FAILED`` is terminal until an explicit retry
+    requeues the same row. A re-run with a different extraction configuration
+    (e.g. a newer prompt version) is a *new* row, not a status change.
+    """
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class ReviewLogDecision(str, Enum):
+    """The review decision recorded in :class:`NovelKnowledgeReviewLog`."""
+
+    CONFIRM = "CONFIRM"
+    REJECT = "REJECT"
 
 
 class AssertionState(str, Enum):
@@ -803,3 +828,158 @@ class NovelKnowledgeInvalidationJob(Base):
 
     def __repr__(self):
         return f"<NovelKnowledgeInvalidationJob(id={self.id}, chapter_id={self.chapter_id}, status={self.status})>"
+
+
+# ---------------------------------------------------------------------------
+# 3.9 NovelKnowledgeExtractionRun (M2.7.2)
+# ---------------------------------------------------------------------------
+class NovelKnowledgeExtractionRun(Base):
+    """One persisted knowledge-extraction attempt for a chapter revision.
+
+    A run is the durable, observable counterpart of the Celery extraction task:
+    it carries the state machine (``PENDING -> RUNNING -> SUCCEEDED/FAILED``,
+    plus ``CANCELLED`` for a queued run superseded before it started), a worker
+    lease used for crash recovery and fencing, and a record of what was actually
+    run (prompt version, model / provider snapshots without any credential).
+
+    Idempotency is keyed by ``idempotency_key`` — a stable hash over
+    ``(project, chapter, revision, prompt_version, config fingerprint)``. The
+    permanent unique constraint ``(project_id, idempotency_key)`` therefore
+    means "one row per configuration", *not* "one row per revision": a newer
+    prompt version produces a different key and may extract the same revision
+    again. Concurrent *different* configurations are forbidden by the partial
+    unique index on ``(chapter_id, revision_id)`` restricted to the active
+    statuses.
+    """
+
+    __tablename__ = "novel_knowledge_extraction_run"
+    __table_args__ = (
+        UniqueConstraint("project_id", "idempotency_key", name="uq_novel_extraction_run_idempotency"),
+        CheckConstraint("attempt >= 0", name="ck_novel_extraction_run_attempt"),
+        ForeignKeyConstraint(
+            ["project_id"], ["novel_project.id"], name="fk_novel_extraction_run_project", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["chapter_id", "project_id"],
+            ["novel_chapter.id", "novel_chapter.project_id"],
+            name="fk_novel_extraction_run_chapter",
+            ondelete="CASCADE",
+        ),
+        # The revision must belong to the declared chapter (§4.1 convention).
+        ForeignKeyConstraint(
+            ["revision_id", "chapter_id"],
+            ["chapter_revision.id", "chapter_revision.chapter_id"],
+            name="fk_novel_extraction_run_revision",
+            ondelete="RESTRICT",
+        ),
+        Index("idx_novel_extraction_run_project_status", "project_id", "status"),
+        Index("idx_novel_extraction_run_project_chapter", "project_id", "chapter_id"),
+        Index("idx_novel_extraction_run_lease", "status", "lease_expires_at"),
+        # At most one *active* run per revision; SUCCEEDED/FAILED/CANCELLED
+        # history rows do not participate, so a later prompt version can run.
+        Index(
+            "uq_novel_extraction_run_active",
+            "chapter_id",
+            "revision_id",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING','RUNNING')"),
+            sqlite_where=text("status IN ('PENDING','RUNNING')"),
+        ),
+    )
+
+    id = Column(String(24), primary_key=True, default=lambda: "nker" + random_id())
+    project_id = Column(String(24), nullable=False, index=True)
+    chapter_id = Column(String(24), nullable=False, index=True)
+    revision_id = Column(String(24), nullable=False, index=True)
+    status = Column(EnumColumn(ExtractionRunStatus), nullable=False, default=ExtractionRunStatus.PENDING, index=True)
+    attempt = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=3)
+    idempotency_key = Column(String(64), nullable=False)  # sha256(project|chapter|revision|prompt_version|config)
+    prompt_version = Column(String(32), nullable=False, default="v1")
+    lease_owner = Column(String(64), nullable=True)  # Fencing token of the worker holding the lease
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    model_snapshot = Column(JSON, nullable=True)  # Actual model settings used; never carries credentials
+    provider_snapshot = Column(JSON, nullable=True)  # Provider identity; never carries the API key / base URL
+    result_counts = Column(JSON, nullable=True)  # Evidence / entity / alias / relationship counters
+    error_code = Column(String(64), nullable=True)
+    error_message = Column(Text, nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    created_by = Column(String(24), nullable=True)  # App-layer relation to user.id
+    gmt_created = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    gmt_updated = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+
+    def __repr__(self):
+        return f"<NovelKnowledgeExtractionRun(id={self.id}, revision_id={self.revision_id}, status={self.status})>"
+
+
+# ---------------------------------------------------------------------------
+# 3.10 NovelKnowledgeReviewLog (M2.7.2)
+# ---------------------------------------------------------------------------
+class NovelKnowledgeReviewLog(Base):
+    """Append-only audit record of one candidate review decision.
+
+    Exactly one of ``entity_id`` / ``alias_id`` / ``relationship_id`` is set
+    (CHECK constraint), so a log row can never describe an ambiguous target.
+    ``before_snapshot`` / ``after_snapshot`` are full JSON snapshots of the
+    reviewed row and ``row_version_before`` / ``row_version_after`` record the
+    optimistic-concurrency versions around the transition.
+
+    The table is insert-only: it has no ``gmt_updated`` / ``gmt_deleted`` and no
+    repository or API exposes an update or delete path. Rows are written in the
+    same transaction as the review compare-and-swap, so a failed review leaves
+    no log behind.
+    """
+
+    __tablename__ = "novel_knowledge_review_log"
+    __table_args__ = (
+        CheckConstraint(
+            "(entity_id IS NOT NULL AND alias_id IS NULL AND relationship_id IS NULL)"
+            " OR (entity_id IS NULL AND alias_id IS NOT NULL AND relationship_id IS NULL)"
+            " OR (entity_id IS NULL AND alias_id IS NULL AND relationship_id IS NOT NULL)",
+            name="ck_novel_review_log_single_target",
+        ),
+        ForeignKeyConstraint(
+            ["project_id"], ["novel_project.id"], name="fk_novel_review_log_project", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["entity_id", "project_id"],
+            ["novel_entity.id", "novel_entity.project_id"],
+            name="fk_novel_review_log_entity",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["alias_id", "project_id"],
+            ["novel_entity_alias.id", "novel_entity_alias.project_id"],
+            name="fk_novel_review_log_alias",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["relationship_id", "project_id"],
+            ["novel_relationship.id", "novel_relationship.project_id"],
+            name="fk_novel_review_log_relationship",
+            ondelete="CASCADE",
+        ),
+        Index("idx_novel_review_log_project", "project_id", "gmt_created"),
+        Index("idx_novel_review_log_entity", "entity_id"),
+        Index("idx_novel_review_log_alias", "alias_id"),
+        Index("idx_novel_review_log_relationship", "relationship_id"),
+    )
+
+    id = Column(String(24), primary_key=True, default=lambda: "nkrl" + random_id())
+    project_id = Column(String(24), nullable=False, index=True)
+    entity_id = Column(String(24), nullable=True)
+    alias_id = Column(String(24), nullable=True)
+    relationship_id = Column(String(24), nullable=True)
+    decision = Column(EnumColumn(ReviewLogDecision), nullable=False)
+    before_snapshot = Column(JSON, nullable=True)
+    after_snapshot = Column(JSON, nullable=True)
+    row_version_before = Column(Integer, nullable=False)
+    row_version_after = Column(Integer, nullable=False)
+    reviewed_by = Column(String(24), nullable=True)  # App-layer relation to user.id
+    reviewed_at = Column(DateTime(timezone=True), nullable=False)
+    note = Column(Text, nullable=True)
+    gmt_created = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    def __repr__(self):
+        return f"<NovelKnowledgeReviewLog(id={self.id}, decision={self.decision})>"

@@ -111,6 +111,7 @@ class ErrorCode(Enum):
     NOVEL_ENTITY_TYPE_MISMATCH = ("NOVEL_ENTITY_TYPE_MISMATCH", 2219, HTTPStatus.BAD_REQUEST)
     NOVEL_INVALIDATION_JOB_NOT_FOUND = ("NOVEL_INVALIDATION_JOB_NOT_FOUND", 2220, HTTPStatus.NOT_FOUND)
     NOVEL_REVIEW_CONFLICT = ("NOVEL_REVIEW_CONFLICT", 2221, HTTPStatus.CONFLICT)
+    NOVEL_EXTRACTION_RUN_NOT_FOUND = ("NOVEL_EXTRACTION_RUN_NOT_FOUND", 2222, HTTPStatus.NOT_FOUND)
 
     # Future resources can use ranges:
     # 2100-2199: Reserved for future resource type 3
@@ -560,6 +561,16 @@ class NovelReviewConflictException(BusinessException):
 
     def __init__(self, message: str, details: Dict[str, Any] = None):
         super().__init__(ErrorCode.NOVEL_REVIEW_CONFLICT, message, details)
+
+
+class NovelExtractionRunNotFoundException(BusinessException):
+    """A knowledge extraction run does not exist in the requested project."""
+
+    def __init__(self, run_id: str = None):
+        message = "Novel knowledge extraction run not found"
+        if run_id:
+            message += f": {run_id}"
+        super().__init__(ErrorCode.NOVEL_EXTRACTION_RUN_NOT_FOUND, message, {"run_id": run_id})
 
 
 # Convenience functions for common exceptions

@@ -543,9 +543,7 @@ async def test_create_chapter_rejects_duplicate_chapter_number_without_partial_w
 # --------------------------------------------------------------------------- #
 # Chapter detail
 # --------------------------------------------------------------------------- #
-async def test_get_chapter_returns_metadata(
-    client, app, project_service, volume_service, chapter_service
-):
+async def test_get_chapter_returns_metadata(client, app, project_service, volume_service, chapter_service):
     project = await _make_project(project_service)
     volume = await volume_service.create_volume(project.id, USER, title="Vol 1")
     chapter = await _make_chapter(
@@ -617,9 +615,7 @@ async def test_get_chapter_rejects_non_owner(client, app, project_service, chapt
     assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
 
 
-async def test_get_chapter_soft_deleted_project_returns_404(
-    client, app, project_service, chapter_service
-):
+async def test_get_chapter_soft_deleted_project_returns_404(client, app, project_service, chapter_service):
     project = await _make_project(project_service)
     chapter = await _make_chapter(chapter_service, project.id)
     await project_service.delete_project(project.id, USER)
@@ -631,9 +627,7 @@ async def test_get_chapter_soft_deleted_project_returns_404(
     assert response.json()["error_code"] == "NOVEL_PROJECT_NOT_FOUND"
 
 
-async def test_get_chapter_rejects_chapter_from_another_project(
-    client, app, project_service, chapter_service
-):
+async def test_get_chapter_rejects_chapter_from_another_project(client, app, project_service, chapter_service):
     project = await _make_project(project_service, title="Alpha")
     other = await _make_project(project_service, title="Beta")
     foreign_chapter = await _make_chapter(chapter_service, other.id, title="Elsewhere")
@@ -645,9 +639,7 @@ async def test_get_chapter_rejects_chapter_from_another_project(
     assert response.json()["error_code"] == "NOVEL_CHAPTER_NOT_FOUND"
 
 
-async def test_get_chapter_rejects_chapter_of_another_user(
-    client, app, project_service, chapter_service
-):
+async def test_get_chapter_rejects_chapter_of_another_user(client, app, project_service, chapter_service):
     project = await _make_project(project_service)
     foreign = await _make_project(project_service, user_id=OTHER_USER, title="Foreign")
     foreign_chapter = await _make_chapter(chapter_service, foreign.id, user_id=OTHER_USER)
@@ -659,16 +651,12 @@ async def test_get_chapter_rejects_chapter_of_another_user(
     assert response.json()["error_code"] == "NOVEL_CHAPTER_NOT_FOUND"
 
 
-async def test_get_chapter_ignores_client_supplied_user_id(
-    client, app, project_service, chapter_service
-):
+async def test_get_chapter_ignores_client_supplied_user_id(client, app, project_service, chapter_service):
     project = await _make_project(project_service)
     chapter = await _make_chapter(chapter_service, project.id)
     _login(app)
 
-    response = await client.get(
-        _chapter_path(project.id, chapter.id), params={"user_id": OTHER_USER}
-    )
+    response = await client.get(_chapter_path(project.id, chapter.id), params={"user_id": OTHER_USER})
 
     assert response.status_code == 200
     assert response.json()["id"] == chapter.id
@@ -688,4 +676,3 @@ async def test_get_chapter_is_consistent_with_create_and_list(client, app, proje
 
     listed = await client.get(_chapters_path(project.id))
     assert [item["id"] for item in listed.json()["items"]] == [chapter_id]
-

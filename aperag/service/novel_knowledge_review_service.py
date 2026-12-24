@@ -50,12 +50,12 @@ Guarantees:
 - **No destructive write** -- rejecting only changes ``review_status``; the row
   (and its evidence links) is retained.
 
-Review-history note: ``novel_entity`` has ``reviewed_by`` / ``reviewed_at`` /
-``review_note`` and every reviewed row has ``row_version``, so the *latest*
-review of an entity is recorded. Aliases and relationships have no such columns
-and there is no append-only review-log table, so a full "before/after/changes"
-audit trail cannot be persisted without a schema change; that part is
-intentionally left unimplemented (see the stage report).
+Review-history note: every review also appends one immutable row to
+``novel_knowledge_review_log`` (M2.7.2) — decision, full before/after
+snapshots, both ``row_version`` values, reviewer, timestamp and note. The log
+row is inserted inside the same transaction as the compare-and-swap, so a
+review that loses the CAS (or fails validation) leaves no log behind, and the
+log has no update/delete path.
 """
 
 import logging
@@ -95,6 +95,7 @@ from aperag.novel.repositories import (
     REVIEW_WRITE_UNIQUE_CONFLICT,
     REVIEW_WRITE_UPDATED,
     REVIEW_WRITE_VERSION_CONFLICT,
+    ReviewLogContext,
     ReviewWriteResult,
 )
 from aperag.service.novel_evidence_service import NovelEvidenceService
@@ -343,6 +344,20 @@ class NovelKnowledgeReviewService:
             {"resource": resource, "resource_id": resource_id, "status": result.status},
         )
 
+    def _review_log(self, target_status, user_id: str, reviewed_at, note: Optional[str] = None) -> ReviewLogContext:
+        """Audit context for the append-only review log of this transition."""
+        decision = (
+            ReviewDecision.CONFIRM.value
+            if target_status == KnowledgeReviewStatus.CONFIRMED
+            else ReviewDecision.REJECT.value
+        )
+        return ReviewLogContext(
+            decision=decision,
+            reviewed_by=user_id,
+            reviewed_at=reviewed_at,
+            note=note,
+        )
+
     # ------------------------------------------------------------------ #
     # Change validation
     # ------------------------------------------------------------------ #
@@ -441,15 +456,17 @@ class NovelKnowledgeReviewService:
             await self._require_valid_evidence(entity.project_id, user_id, entity.id, "entity")
 
         values = self._entity_changes(changes)
+        reviewed_at = utc_now()
         result = await self.db_ops.review_novel_entity_atomic(
             project_id=entity.project_id,
             entity_id=entity.id,
             review_status=target_status,
             expected_row_version=expected,
             reviewed_by=user_id,
-            reviewed_at=utc_now(),
+            reviewed_at=reviewed_at,
             review_note=review_note,
             changes=values,
+            review_log=self._review_log(target_status, user_id, reviewed_at, review_note),
         )
         logger.info("entity %s reviewed as %s by %s", entity_id, _enum_value(target_status), user_id)
         return self._settle(
@@ -508,6 +525,7 @@ class NovelKnowledgeReviewService:
             review_status=target_status,
             expected_row_version=expected,
             changes=values,
+            review_log=self._review_log(target_status, user_id, utc_now()),
         )
         if result.status == REVIEW_WRITE_UNIQUE_CONFLICT:
             raise NovelEntityAliasConflictException(
@@ -571,6 +589,7 @@ class NovelKnowledgeReviewService:
             review_status=target_status,
             expected_row_version=expected,
             changes=values,
+            review_log=self._review_log(target_status, user_id, utc_now()),
         )
         logger.info(
             "relationship %s reviewed as %s by %s",

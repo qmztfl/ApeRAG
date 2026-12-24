@@ -51,6 +51,9 @@ NOVEL_TABLES = [
     "novel_relationship_evidence",
     "novel_entity_merge_log",
     "novel_knowledge_invalidation_job",
+    # Novel knowledge run management / review audit (M2.7.2).
+    "novel_knowledge_extraction_run",
+    "novel_knowledge_review_log",
 ]
 
 

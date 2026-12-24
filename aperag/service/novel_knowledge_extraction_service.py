@@ -45,6 +45,13 @@ Design decisions worth keeping in mind:
 - **One transaction.** The service uses a single session for every write; the
   Celery task commits once on success and rolls back on failure
   (:func:`run_extraction_task_body`).
+
+M2.7.2 splits the pipeline into :meth:`NovelKnowledgeExtractionService.prepare_extraction`
+(reads), :meth:`NovelKnowledgeExtractionService.generate_plan` (the model call,
+outside any database transaction) and
+:meth:`NovelKnowledgeExtractionService.persist_extraction_plan` (writes), so the
+run-managed worker can commit the knowledge rows together with the run state
+without ever holding a transaction across the LLM call.
 """
 
 import logging
@@ -149,6 +156,47 @@ class _PersistStats:
     evidence_links: int = 0
     entity_ids: Dict[str, str] = field(default_factory=dict)
 
+    def to_dict(self) -> Dict[str, int]:
+        """Counters only (the internal id map is not part of the public result)."""
+        return {key: value for key, value in asdict(self).items() if key != "entity_ids"}
+
+
+#: Status of :meth:`NovelKnowledgeExtractionService.prepare_extraction`.
+EXTRACTION_PREPARATION_READY = "ready"
+EXTRACTION_PREPARATION_EMPTY = "empty"
+
+
+@dataclass
+class ExtractionPreparation:
+    """Read-only preparation of one extraction (no LLM call, no write).
+
+    Holds primitives only (never ORM instances) so it stays valid after the
+    read transaction has been closed, which is what lets the run-managed
+    worker call the model without holding a database transaction.
+    """
+
+    status: str
+    content: str = ""
+    chapter_title: str = ""
+    chapter_id: str = ""
+    revision_id: str = ""
+    completion: Any = None
+    model_snapshot: Optional[Dict[str, Any]] = None
+    provider_snapshot: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class ExtractionPlanResult:
+    """Outcome of :meth:`NovelKnowledgeExtractionService.generate_plan`."""
+
+    plan: Optional[ExtractionPlan] = None
+    error_code: Optional[str] = None
+    error: Optional[str] = None
+
+    @property
+    def failed(self) -> bool:
+        return self.error_code is not None
+
 
 class NovelKnowledgeExtractionService:
     """Extract chapter knowledge into CANDIDATE rows.
@@ -240,22 +288,6 @@ class NovelKnowledgeExtractionService:
         db_ops = AsyncDatabaseOps(session)
         run_id = analysis_run_id or ("nka" + random_id())
 
-        # 1. Ownership chain: project -> chapter -> revision.
-        project = await db_ops.get_novel_project_by_id(project_id, user_id)
-        if project is None:
-            raise NovelProjectNotFoundException(project_id)
-        chapter = await db_ops.get_novel_chapter(chapter_id, project_id)
-        if chapter is None:
-            raise NovelChapterNotFoundException(chapter_id)
-        revision = await db_ops.get_chapter_revision(revision_id)
-        if revision is None or revision.chapter_id != chapter_id:
-            raise NovelRevisionNotFoundException(revision_id)
-
-        # 2. Body of the target revision.
-        content = await self.content_store.load_content(revision.content_path)
-        if content is None:
-            raise NovelInvalidOperationException("revision content is not available", {"revision_id": revision_id})
-
         execution = ExtractionExecution(
             project_id=project_id,
             chapter_id=chapter_id,
@@ -264,36 +296,19 @@ class NovelKnowledgeExtractionService:
             status=EXTRACTION_STATUS_EMPTY,
         )
 
-        # 3. An empty body has nothing to extract: never call the model.
-        if not content.strip():
+        # 1-4. Ownership chain, body and completion model (no LLM call, no write).
+        preparation = await self.prepare_extraction(project_id, chapter_id, revision_id, user_id, llm_config=llm_config)
+        if preparation.status == EXTRACTION_PREPARATION_EMPTY:
             logger.info("chapter %s revision %s is empty; nothing to extract", chapter_id, revision_id)
             return execution
 
-        # 4. Completion model.
-        completion = await self._resolve_completion_service(db_ops, project, user_id, llm_config)
-
-        prompt = build_extraction_prompt(chapter.title, content)
-        try:
-            raw = await completion.agenerate(history=[], prompt=prompt)
-        except Exception as exc:  # noqa: BLE001 - reported through the execution result
-            logger.warning("knowledge extraction LLM call failed for revision %s: %s", revision_id, exc)
+        # 5. Call the model and validate before writing anything.
+        generated = await self.generate_plan(preparation)
+        if generated.failed:
             execution.status = EXTRACTION_STATUS_FAILED
-            execution.error_code = EXTRACTION_ERROR_LLM_CALL
-            execution.error = str(exc)
+            execution.error_code = generated.error_code
+            execution.error = generated.error
             return execution
-
-        # 5. Validate before writing anything.
-        try:
-            output = parse_extraction_response(raw)
-            plan = build_extraction_plan(output, content)
-        except ExtractionValidationError as exc:
-            logger.warning("knowledge extraction output rejected for revision %s: %s", revision_id, exc)
-            execution.status = EXTRACTION_STATUS_FAILED
-            execution.error_code = EXTRACTION_ERROR_INVALID_OUTPUT
-            execution.error = str(exc)
-            return execution
-
-        logger.info("knowledge extraction plan for revision %s: %s", revision_id, extraction_plan_stats(plan))
 
         # 6. Persist as candidates.
         stats = await self._persist_plan(
@@ -304,7 +319,7 @@ class NovelKnowledgeExtractionService:
             revision_id=revision_id,
             user_id=user_id,
             run_id=run_id,
-            plan=plan,
+            plan=generated.plan,
         )
 
         execution.status = EXTRACTION_STATUS_COMPLETED
@@ -318,6 +333,112 @@ class NovelKnowledgeExtractionService:
         execution.relationships_reused = stats.relationships_reused
         execution.evidence_links = stats.evidence_links
         return execution
+
+    async def prepare_extraction(
+        self,
+        project_id: str,
+        chapter_id: str,
+        revision_id: str,
+        user_id: str,
+        *,
+        llm_config: Optional[dict] = None,
+    ) -> ExtractionPreparation:
+        """Steps 1-4 of the pipeline: ownership, body and completion model.
+
+        Performs reads only, so a caller that separates the model call from the
+        database write (the M2.7.2 run worker) can close the read transaction
+        before invoking the model. Raises the usual ownership/validation
+        exceptions; an empty body is reported through ``status`` instead.
+        """
+        db_ops = self.db_ops
+
+        project = await db_ops.get_novel_project_by_id(project_id, user_id)
+        if project is None:
+            raise NovelProjectNotFoundException(project_id)
+        chapter = await db_ops.get_novel_chapter(chapter_id, project_id)
+        if chapter is None:
+            raise NovelChapterNotFoundException(chapter_id)
+        revision = await db_ops.get_chapter_revision(revision_id)
+        if revision is None or revision.chapter_id != chapter_id:
+            raise NovelRevisionNotFoundException(revision_id)
+
+        content = await self.content_store.load_content(revision.content_path)
+        if content is None:
+            raise NovelInvalidOperationException("revision content is not available", {"revision_id": revision_id})
+
+        preparation = ExtractionPreparation(
+            status=EXTRACTION_PREPARATION_EMPTY,
+            content=content,
+            chapter_title=chapter.title,
+            chapter_id=chapter_id,
+            revision_id=revision_id,
+        )
+        if not content.strip():
+            return preparation
+
+        completion, model_snapshot, provider_snapshot = await self._resolve_completion_service(
+            db_ops, project, user_id, llm_config
+        )
+        preparation.status = EXTRACTION_PREPARATION_READY
+        preparation.completion = completion
+        preparation.model_snapshot = model_snapshot
+        preparation.provider_snapshot = provider_snapshot
+        return preparation
+
+    async def generate_plan(self, preparation: ExtractionPreparation) -> ExtractionPlanResult:
+        """Step 5: call the completion model and validate its output.
+
+        Holds no database transaction: the caller is expected to have finished
+        all reads before calling this. Failures are returned, never raised.
+        """
+        prompt = build_extraction_prompt(preparation.chapter_title, preparation.content)
+        try:
+            raw = await preparation.completion.agenerate(history=[], prompt=prompt)
+        except Exception as exc:  # noqa: BLE001 - reported through the result
+            logger.warning("knowledge extraction LLM call failed for revision %s: %s", preparation.revision_id, exc)
+            return ExtractionPlanResult(error_code=EXTRACTION_ERROR_LLM_CALL, error=str(exc))
+
+        try:
+            output = parse_extraction_response(raw)
+            plan = build_extraction_plan(output, preparation.content)
+        except ExtractionValidationError as exc:
+            logger.warning("knowledge extraction output rejected for revision %s: %s", preparation.revision_id, exc)
+            return ExtractionPlanResult(error_code=EXTRACTION_ERROR_INVALID_OUTPUT, error=str(exc))
+
+        logger.info(
+            "knowledge extraction plan for revision %s: %s", preparation.revision_id, extraction_plan_stats(plan)
+        )
+        return ExtractionPlanResult(plan=plan)
+
+    async def persist_extraction_plan(
+        self,
+        *,
+        project_id: str,
+        chapter_id: str,
+        revision_id: str,
+        user_id: str,
+        run_id: str,
+        plan: ExtractionPlan,
+    ) -> Dict[str, int]:
+        """Persist a validated plan through the existing M2.3 services.
+
+        Must be called with an injected session so the caller owns the
+        transaction (the run worker commits the knowledge rows and the run's
+        ``SUCCEEDED`` state together).
+        """
+        if self._session is None:
+            raise RuntimeError("persist_extraction_plan requires a session-bound service")
+        stats = await self._persist_plan(
+            session=self._session,
+            db_ops=AsyncDatabaseOps(self._session),
+            project_id=project_id,
+            chapter_id=chapter_id,
+            revision_id=revision_id,
+            user_id=user_id,
+            run_id=run_id,
+            plan=plan,
+        )
+        return stats.to_dict()
 
     async def _persist_plan(
         self,
@@ -529,8 +650,14 @@ class NovelKnowledgeExtractionService:
     async def _resolve_completion_service(
         self, db_ops: AsyncDatabaseOps, project, user_id: str, llm_config: Optional[dict]
     ):
+        """Resolve the completion model and the non-secret configuration snapshot.
+
+        Returns ``(completion, model_snapshot, provider_snapshot)``. The
+        snapshots deliberately contain no API key, secret or base URL: they are
+        persisted on the extraction run for traceability only.
+        """
         if self.completion_service is not None:
-            return self.completion_service
+            return self.completion_service, None, None
 
         config = llm_config or await self._project_llm_config(db_ops, project)
         provider_name = config.get("model_service_provider")
@@ -558,7 +685,7 @@ class NovelKnowledgeExtractionService:
         # time, which an injected (test) completion service does not need.
         from aperag.llm.completion.completion_service import CompletionService
 
-        return CompletionService(
+        completion = CompletionService(
             provider=custom_llm_provider,
             model=model_name,
             base_url=provider.base_url,
@@ -566,6 +693,14 @@ class NovelKnowledgeExtractionService:
             temperature=DEFAULT_TEMPERATURE if temperature is None else float(temperature),
             max_tokens=config.get("max_tokens"),
         )
+        model_snapshot = {
+            "provider": provider_name,
+            "model": model_name,
+            "temperature": DEFAULT_TEMPERATURE if temperature is None else float(temperature),
+            "max_tokens": config.get("max_tokens"),
+        }
+        provider_snapshot = {"provider": provider_name, "custom_llm_provider": custom_llm_provider}
+        return completion, model_snapshot, provider_snapshot
 
     async def _project_llm_config(self, db_ops: AsyncDatabaseOps, project) -> Dict[str, Any]:
         """Read the completion settings of the project's dedicated collection."""

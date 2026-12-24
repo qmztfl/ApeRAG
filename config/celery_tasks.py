@@ -1042,46 +1042,56 @@ def reconcile_novel_import_jobs_task():
 
 
 @current_app.task
-def extract_novel_chapter_knowledge_task(
-    project_id: str,
-    chapter_id: str,
-    revision_id: str,
-    user_id: str,
-    llm_config: dict = None,
-    analysis_run_id: str = None,
-):
-    """Extract knowledge candidates from one chapter revision (M2.4.1).
+def extract_novel_chapter_knowledge_task(run_id: str):
+    """Execute one persisted novel knowledge extraction run (M2.7.2).
 
-    LLM / model-output failures are returned as an explicit ``failed`` payload
-    (no retry, no partial data). Unexpected failures, e.g. a database error,
-    roll back the whole run and propagate so Celery records a failed task.
+    The task takes only the ``run_id``: the run row owns the state machine,
+    the attempt budget and the worker lease, so duplicate deliveries and stale
+    workers are handled by database compare-and-swap instead of by the Celery
+    task id. Failures are recorded on the run; unexpected errors propagate so
+    Celery records a failed task, and the expired lease is recovered by Beat.
     """
     try:
         async def execute():
-            from aperag.service.novel_knowledge_extraction_service import run_extraction_task_body
+            from aperag.service.novel_knowledge_extraction_run_service import (
+                run_extraction_run_task_body,
+            )
 
             async with _new_async_session() as session:
-                return await run_extraction_task_body(
-                    session,
-                    project_id=project_id,
-                    chapter_id=chapter_id,
-                    revision_id=revision_id,
-                    user_id=user_id,
-                    llm_config=llm_config,
-                    analysis_run_id=analysis_run_id,
-                )
+                return await run_extraction_run_task_body(session, run_id)
 
         import asyncio
         result = asyncio.run(execute())
         logger.info(
-            "Novel knowledge extraction for revision %s finished with status %s",
-            revision_id,
+            "Novel knowledge extraction run %s finished with status %s",
+            run_id,
             result.get("status"),
         )
         return result
     except Exception as e:
         logger.error(
-            f"Novel knowledge extraction failed for revision {revision_id}: {e}", exc_info=True
+            f"Novel knowledge extraction run {run_id} failed: {e}", exc_info=True
         )
+        raise
+
+
+@current_app.task
+def recover_novel_extraction_runs_task():
+    """Periodic task that reclaims crashed extraction runs and re-dispatches them."""
+    try:
+        async def execute():
+            from aperag.service.novel_knowledge_extraction_run_service import (
+                NovelKnowledgeExtractionRunService,
+            )
+
+            service = NovelKnowledgeExtractionRunService()
+            return await service.recover_stale_runs()
+
+        import asyncio
+        result = asyncio.run(execute())
+        logger.info(f"Novel extraction run recovery completed: {result}")
+        return result
+    except Exception as e:
+        logger.error(f"Novel extraction run recovery failed: {e}", exc_info=True)
         raise
 

@@ -38,6 +38,7 @@ Two "rich" methods exist:
 """
 
 import secrets
+import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -3573,6 +3574,80 @@ class ReviewWriteResult:
     row: Optional[object] = None
 
 
+@dataclass
+class ReviewLogContext:
+    """Caller-supplied audit context for one review write (M2.7.2).
+
+    The before/after snapshots and row versions are captured inside the review
+    transaction, not by the caller, so they always describe the row the
+    compare-and-swap actually transitioned.
+    """
+
+    decision: object  # ``knowledge.ReviewLogDecision`` or its string value
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    note: Optional[str] = None
+
+
+def _review_row_snapshot(row) -> Dict[str, object]:
+    """Full, JSON-safe business snapshot of one reviewed row."""
+    if row is None:
+        return {}
+    return {column.name: _snapshot_value(getattr(row, column.name)) for column in row.__table__.columns}
+
+
+@dataclass
+class _ReviewRowState:
+    """Frozen pre-review state.
+
+    The snapshot and the row version are captured *before* the update: the
+    ORM identity map would otherwise refresh the same instance in place when
+    the row is re-read after the update, making a "before" snapshot show the
+    after state.
+    """
+
+    snapshot: Dict[str, object]
+    row_version: int
+
+
+def _review_row_state(row) -> Optional[_ReviewRowState]:
+    if row is None:
+        return None
+    return _ReviewRowState(snapshot=_review_row_snapshot(row), row_version=row.row_version)
+
+
+async def _append_review_log(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    context: ReviewLogContext,
+    before: Optional[_ReviewRowState],
+    after,
+    entity_id: Optional[str] = None,
+    alias_id: Optional[str] = None,
+    relationship_id: Optional[str] = None,
+) -> knowledge.NovelKnowledgeReviewLog:
+    """Insert the append-only review log for a transition that just succeeded."""
+    after_state = _review_row_state(after)
+    log = knowledge.NovelKnowledgeReviewLog(
+        project_id=project_id,
+        entity_id=entity_id,
+        alias_id=alias_id,
+        relationship_id=relationship_id,
+        decision=knowledge.ReviewLogDecision(getattr(context.decision, "value", context.decision)),
+        before_snapshot=before.snapshot if before is not None else {},
+        after_snapshot=after_state.snapshot if after_state is not None else {},
+        row_version_before=before.row_version if before is not None else 0,
+        row_version_after=after_state.row_version if after_state is not None else 0,
+        reviewed_by=context.reviewed_by,
+        reviewed_at=context.reviewed_at or utc_now(),
+        note=context.note,
+    )
+    session.add(log)
+    await session.flush()
+    return log
+
+
 def _valid_evidence_exists(project_id: str, link_model, target_column, target_expression):
     """``EXISTS`` a live VALID evidence row linked to the reviewed row.
 
@@ -3645,6 +3720,7 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
         reviewed_at=None,
         review_note: Optional[str] = None,
         changes: Optional[Dict[str, object]] = None,
+        review_log: Optional[ReviewLogContext] = None,
     ) -> ReviewWriteResult:
         values: Dict[str, object] = dict(changes or {})
         values.update(
@@ -3675,9 +3751,24 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
         async def _operation(session: AsyncSession):
             # Entity review never touches a unique constraint, so the update can
             # join the caller's transaction directly (no savepoint).
+            before = None
+            if review_log is not None:
+                before = _review_row_state(
+                    await _reload_review_row(session, knowledge.NovelEntity, entity_id, project_id)
+                )
             result = await session.execute(update(knowledge.NovelEntity).where(*conditions).values(**values))
             row = await _reload_review_row(session, knowledge.NovelEntity, entity_id, project_id)
             if (result.rowcount or 0) == 1 and row is not None:
+                if review_log is not None:
+                    # Same transaction as the CAS: a failed review leaves no log.
+                    await _append_review_log(
+                        session,
+                        project_id=project_id,
+                        context=review_log,
+                        before=before,
+                        after=row,
+                        entity_id=row.id,
+                    )
                 return ReviewWriteResult(REVIEW_WRITE_UPDATED, row)
             if row is None:
                 return ReviewWriteResult(REVIEW_WRITE_NOT_FOUND)
@@ -3699,6 +3790,7 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
         review_status,
         expected_row_version: int,
         changes: Optional[Dict[str, object]] = None,
+        review_log: Optional[ReviewLogContext] = None,
     ) -> ReviewWriteResult:
         values: Dict[str, object] = dict(changes or {})
         values.update(
@@ -3726,6 +3818,11 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
             )
 
         async def _operation(session: AsyncSession):
+            before = None
+            if review_log is not None:
+                before = _review_row_state(
+                    await _reload_review_row(session, knowledge.NovelEntityAlias, alias_id, project_id)
+                )
             try:
                 async with session.begin_nested():
                     result = await session.execute(
@@ -3737,6 +3834,15 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
                 return ReviewWriteResult(REVIEW_WRITE_UNIQUE_CONFLICT)
             row = await _reload_review_row(session, knowledge.NovelEntityAlias, alias_id, project_id)
             if (result.rowcount or 0) == 1 and row is not None:
+                if review_log is not None:
+                    await _append_review_log(
+                        session,
+                        project_id=project_id,
+                        context=review_log,
+                        before=before,
+                        after=row,
+                        alias_id=row.id,
+                    )
                 return ReviewWriteResult(REVIEW_WRITE_UPDATED, row)
             if row is None:
                 return ReviewWriteResult(REVIEW_WRITE_NOT_FOUND)
@@ -3768,6 +3874,7 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
         review_status,
         expected_row_version: int,
         changes: Optional[Dict[str, object]] = None,
+        review_log: Optional[ReviewLogContext] = None,
     ) -> ReviewWriteResult:
         values: Dict[str, object] = dict(changes or {})
         values.update(
@@ -3796,9 +3903,23 @@ class AsyncNovelKnowledgeReviewRepositoryMixin(AsyncRepositoryProtocol):
             )
 
         async def _operation(session: AsyncSession):
+            before = None
+            if review_log is not None:
+                before = _review_row_state(
+                    await _reload_review_row(session, knowledge.NovelRelationship, relationship_id, project_id)
+                )
             result = await session.execute(update(knowledge.NovelRelationship).where(*conditions).values(**values))
             row = await _reload_review_row(session, knowledge.NovelRelationship, relationship_id, project_id)
             if (result.rowcount or 0) == 1 and row is not None:
+                if review_log is not None:
+                    await _append_review_log(
+                        session,
+                        project_id=project_id,
+                        context=review_log,
+                        before=before,
+                        after=row,
+                        relationship_id=row.id,
+                    )
                 return ReviewWriteResult(REVIEW_WRITE_UPDATED, row)
             if row is None:
                 return ReviewWriteResult(REVIEW_WRITE_NOT_FOUND)
@@ -4091,5 +4212,553 @@ class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
             )
             result = await session.execute(stmt)
             return [dict(row._mapping) for row in result.all()]
+
+        return await self._execute_query(_query)
+
+
+# --------------------------------------------------------------------------- #
+# Knowledge extraction runs (M2.7.2)
+# --------------------------------------------------------------------------- #
+EXTRACTION_RUN_FINALIZE_SUCCEEDED = "succeeded"
+EXTRACTION_RUN_FINALIZE_LEASE_LOST = "lease_lost"
+EXTRACTION_RUN_FINALIZE_NOT_FOUND = "not_found"
+
+
+@dataclass
+class ExtractionRunFinalizeResult:
+    """Outcome of :meth:`finalize_extraction_run_atomic`.
+
+    ``status`` is one of the ``EXTRACTION_RUN_FINALIZE_*`` constants. Only
+    ``succeeded`` committed knowledge writes and counters; ``lease_lost`` and
+    ``not_found`` mean **nothing** was written (the worker no longer holds the
+    lease, so no knowledge may be attributed to it).
+    """
+
+    status: str
+    run: Optional[knowledge.NovelKnowledgeExtractionRun] = None
+    counts: Optional[Dict[str, object]] = None
+
+
+class AsyncNovelKnowledgeExtractionRunRepositoryMixin(AsyncRepositoryProtocol):
+    """Persistence and compare-and-swap state transitions of extraction runs.
+
+    All transitions are single conditional ``UPDATE`` statements keyed by
+    ``(id, status, lease_owner)`` so they are safe under duplicate Celery
+    delivery and under a stale worker whose lease was reclaimed:
+
+    - claim: ``PENDING -> RUNNING`` (attempt + 1, lease stamped);
+    - finalize: fenced on ``RUNNING`` + a live lease, persists the knowledge
+      plan and marks ``SUCCEEDED`` in the *same* transaction;
+    - fail: ``RUNNING -> FAILED`` with the error, only for the lease holder;
+    - reclaim: expired ``RUNNING -> PENDING`` (or ``FAILED`` when exhausted).
+    """
+
+    async def get_extraction_run(
+        self, run_id: str, project_id: Optional[str] = None
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelKnowledgeExtractionRun.id == run_id]
+            if project_id is not None:
+                conditions.append(knowledge.NovelKnowledgeExtractionRun.project_id == project_id)
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeExtractionRun)
+                .where(*conditions)
+                .execution_options(populate_existing=True)
+            )
+            return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def get_extraction_run_by_idempotency_key(
+        self, project_id: str, idempotency_key: str
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.project_id == project_id,
+                    knowledge.NovelKnowledgeExtractionRun.idempotency_key == idempotency_key,
+                )
+                .execution_options(populate_existing=True)
+            )
+            return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def find_active_extraction_run(
+        self, project_id: str, chapter_id: str, revision_id: str
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        """Return the single ``PENDING`` / ``RUNNING`` run of a revision, if any."""
+        active = [knowledge.ExtractionRunStatus.PENDING, knowledge.ExtractionRunStatus.RUNNING]
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.project_id == project_id,
+                    knowledge.NovelKnowledgeExtractionRun.chapter_id == chapter_id,
+                    knowledge.NovelKnowledgeExtractionRun.revision_id == revision_id,
+                    knowledge.NovelKnowledgeExtractionRun.status.in_(active),
+                )
+                .order_by(knowledge.NovelKnowledgeExtractionRun.gmt_created.asc())
+                .execution_options(populate_existing=True)
+            )
+            return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def create_extraction_run(
+        self, run: knowledge.NovelKnowledgeExtractionRun
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        """Insert a run; ``None`` means a uniqueness constraint rejected it.
+
+        The insert runs in a savepoint so the caller's transaction (and session)
+        stays usable and can classify the conflict by re-reading the row.
+        """
+
+        async def _operation(session: AsyncSession):
+            try:
+                async with session.begin_nested():
+                    session.add(run)
+                    await session.flush()
+            except IntegrityError:
+                return None
+            await session.refresh(run)
+            return run
+
+        return await self.execute_with_transaction(_operation)
+
+    async def requeue_extraction_run(
+        self, run_id: str, project_id: str
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        """Explicitly requeue a ``FAILED`` / ``CANCELLED`` run as ``PENDING``.
+
+        Only terminal rows are accepted (never an active one), so a retry can
+        never duplicate a running execution. ``attempt`` is reset because this
+        is an explicit retry of the same configuration; the previous error is
+        kept as the failure record until the next terminal transition.
+        """
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                    knowledge.NovelKnowledgeExtractionRun.project_id == project_id,
+                    knowledge.NovelKnowledgeExtractionRun.status.in_(
+                        [knowledge.ExtractionRunStatus.FAILED, knowledge.ExtractionRunStatus.CANCELLED]
+                    ),
+                )
+                .values(
+                    status=knowledge.ExtractionRunStatus.PENDING,
+                    attempt=0,
+                    started_at=None,
+                    finished_at=None,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    gmt_updated=utc_now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                return None
+            return (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeExtractionRun)
+                        .where(knowledge.NovelKnowledgeExtractionRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+
+        return await self.execute_with_transaction(_operation)
+
+    async def claim_extraction_run(
+        self, run_id: str, *, lease_seconds: int = 900, now: Optional[datetime] = None
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        """Atomically claim a ``PENDING`` run for one worker.
+
+        The lease owner is a random fencing token (host + nonce). ``None`` means
+        another worker already claimed it (duplicate delivery), the attempt
+        budget is exhausted, or the row is not claimable.
+        """
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = now or utc_now()
+        token = f"{socket.gethostname()[:40]}:{secrets.token_hex(8)}"[:64]
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                    knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.PENDING,
+                    knowledge.NovelKnowledgeExtractionRun.attempt < knowledge.NovelKnowledgeExtractionRun.max_attempts,
+                )
+                .values(
+                    status=knowledge.ExtractionRunStatus.RUNNING,
+                    attempt=knowledge.NovelKnowledgeExtractionRun.attempt + 1,
+                    started_at=now,
+                    lease_owner=token,
+                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                return None
+            return (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeExtractionRun)
+                        .where(knowledge.NovelKnowledgeExtractionRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+
+        return await self.execute_with_transaction(_operation)
+
+    async def finalize_extraction_run_atomic(
+        self,
+        run_id: str,
+        lease_token: str,
+        persist: Optional[Callable[[AsyncSession], Awaitable[Dict[str, object]]]] = None,
+        *,
+        result_counts: Optional[Dict[str, object]] = None,
+        model_snapshot: Optional[Dict[str, object]] = None,
+        provider_snapshot: Optional[Dict[str, object]] = None,
+        now: Optional[datetime] = None,
+    ) -> ExtractionRunFinalizeResult:
+        """Persist the knowledge plan and mark the run ``SUCCEEDED`` atomically.
+
+        1. fence the run on ``status='RUNNING'`` + ``lease_owner`` + an
+           unexpired lease (a reclaimed lease is refused before any write);
+        2. run ``persist(session)`` — the entity / alias / relationship /
+           evidence writes — inside the same transaction;
+        3. mark the run ``SUCCEEDED`` with the returned counters, fenced again
+           on the same lease; a lost lease raises and rolls everything back.
+        """
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            fenced = (
+                await session.execute(
+                    select(knowledge.NovelKnowledgeExtractionRun.id)
+                    .where(
+                        knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                        knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.RUNNING,
+                        knowledge.NovelKnowledgeExtractionRun.lease_owner == lease_token,
+                        knowledge.NovelKnowledgeExtractionRun.lease_expires_at.isnot(None),
+                        knowledge.NovelKnowledgeExtractionRun.lease_expires_at > now,
+                    )
+                    .with_for_update()
+                )
+            ).first()
+            if fenced is None:
+                run = (
+                    (
+                        await session.execute(
+                            select(knowledge.NovelKnowledgeExtractionRun)
+                            .where(knowledge.NovelKnowledgeExtractionRun.id == run_id)
+                            .execution_options(populate_existing=True)
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                status = EXTRACTION_RUN_FINALIZE_NOT_FOUND if run is None else EXTRACTION_RUN_FINALIZE_LEASE_LOST
+                return ExtractionRunFinalizeResult(status, run)
+
+            counts = await persist(session) if persist is not None else dict(result_counts or {})
+
+            values: Dict[str, object] = dict(
+                status=knowledge.ExtractionRunStatus.SUCCEEDED,
+                result_counts=counts,
+                error_code=None,
+                error_message=None,
+                finished_at=now,
+                lease_owner=None,
+                lease_expires_at=None,
+                gmt_updated=now,
+            )
+            if model_snapshot is not None:
+                values["model_snapshot"] = model_snapshot
+            if provider_snapshot is not None:
+                values["provider_snapshot"] = provider_snapshot
+            completion = await session.execute(
+                update(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                    knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.RUNNING,
+                    knowledge.NovelKnowledgeExtractionRun.lease_owner == lease_token,
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            if (completion.rowcount or 0) != 1:  # pragma: no cover - fenced just above
+                raise RuntimeError(f"extraction run {run_id} lost its lease while finalizing; rolling back")
+            run = (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeExtractionRun)
+                        .where(knowledge.NovelKnowledgeExtractionRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            return ExtractionRunFinalizeResult(EXTRACTION_RUN_FINALIZE_SUCCEEDED, run, counts)
+
+        return await self.execute_with_transaction(_operation)
+
+    async def fail_extraction_run(
+        self,
+        run_id: str,
+        lease_token: str,
+        *,
+        error_code: str,
+        error_message: Optional[str] = None,
+        model_snapshot: Optional[Dict[str, object]] = None,
+        provider_snapshot: Optional[Dict[str, object]] = None,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """``RUNNING -> FAILED`` for the lease holder only (no knowledge writes)."""
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            values: Dict[str, object] = dict(
+                status=knowledge.ExtractionRunStatus.FAILED,
+                error_code=error_code,
+                error_message=error_message,
+                finished_at=now,
+                lease_owner=None,
+                lease_expires_at=None,
+                gmt_updated=now,
+            )
+            if model_snapshot is not None:
+                values["model_snapshot"] = model_snapshot
+            if provider_snapshot is not None:
+                values["provider_snapshot"] = provider_snapshot
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                    knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.RUNNING,
+                    knowledge.NovelKnowledgeExtractionRun.lease_owner == lease_token,
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            return (result.rowcount or 0) == 1
+
+        return await self.execute_with_transaction(_operation)
+
+    async def cancel_extraction_run(
+        self,
+        run_id: str,
+        project_id: str,
+        *,
+        reason: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        """Cancel a run that has not started yet (``PENDING -> CANCELLED``).
+
+        Used when a newer extraction configuration supersedes a queued run: the
+        queued row is cancelled first so the partial unique active index keeps
+        holding. A ``RUNNING`` run is never cancelled here (its worker owns the
+        transition).
+        """
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                    knowledge.NovelKnowledgeExtractionRun.project_id == project_id,
+                    knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.PENDING,
+                )
+                .values(
+                    status=knowledge.ExtractionRunStatus.CANCELLED,
+                    error_code="superseded",
+                    error_message=reason,
+                    finished_at=now,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                return None
+            return (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeExtractionRun)
+                        .where(knowledge.NovelKnowledgeExtractionRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+
+        return await self.execute_with_transaction(_operation)
+
+    async def reclaim_expired_extraction_runs(
+        self, *, now: Optional[datetime] = None, limit: int = 50
+    ) -> List[knowledge.NovelKnowledgeExtractionRun]:
+        """Release the leases of crashed workers (bounded batch).
+
+        An expired ``RUNNING`` row becomes ``PENDING`` again while its attempt
+        budget lasts, otherwise ``FAILED``. The lease owner is cleared in the
+        same statement, so the crashed worker's late finalize is fenced out.
+        """
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            candidates = (
+                await session.execute(
+                    select(
+                        knowledge.NovelKnowledgeExtractionRun.id,
+                        knowledge.NovelKnowledgeExtractionRun.attempt,
+                        knowledge.NovelKnowledgeExtractionRun.max_attempts,
+                    )
+                    .where(
+                        knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.RUNNING,
+                        knowledge.NovelKnowledgeExtractionRun.lease_expires_at.isnot(None),
+                        knowledge.NovelKnowledgeExtractionRun.lease_expires_at <= now,
+                    )
+                    .order_by(knowledge.NovelKnowledgeExtractionRun.lease_expires_at.asc())
+                    .limit(limit)
+                )
+            ).all()
+
+            reclaimed_ids = []
+            for run_id, attempts, max_attempts in candidates:
+                exhausted = attempts >= max_attempts
+                values: Dict[str, object] = dict(
+                    status=(
+                        knowledge.ExtractionRunStatus.FAILED if exhausted else knowledge.ExtractionRunStatus.PENDING
+                    ),
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    finished_at=now if exhausted else None,
+                    gmt_updated=now,
+                )
+                if exhausted:
+                    values["error_code"] = "lease_expired"
+                    values["error_message"] = "worker lease expired after the last allowed attempt"
+                result = await session.execute(
+                    update(knowledge.NovelKnowledgeExtractionRun)
+                    .where(
+                        knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                        knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.RUNNING,
+                        knowledge.NovelKnowledgeExtractionRun.lease_expires_at.isnot(None),
+                        knowledge.NovelKnowledgeExtractionRun.lease_expires_at <= now,
+                    )
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                )
+                if (result.rowcount or 0) == 1:
+                    reclaimed_ids.append(run_id)
+
+            if not reclaimed_ids:
+                return []
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeExtractionRun)
+                .where(knowledge.NovelKnowledgeExtractionRun.id.in_(reclaimed_ids))
+                .order_by(knowledge.NovelKnowledgeExtractionRun.gmt_created.asc())
+                .execution_options(populate_existing=True)
+            )
+            return list(result.scalars().all())
+
+        return await self.execute_with_transaction(_operation)
+
+    async def list_stale_pending_extraction_runs(
+        self,
+        *,
+        created_before: datetime,
+        limit: int = 50,
+        exclude_ids: Optional[List[str]] = None,
+    ) -> List[knowledge.NovelKnowledgeExtractionRun]:
+        """List ``PENDING`` runs older than ``created_before`` (lost dispatch recovery)."""
+
+        async def _query(session: AsyncSession):
+            conditions = [
+                knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.PENDING,
+                knowledge.NovelKnowledgeExtractionRun.gmt_created <= created_before,
+            ]
+            if exclude_ids:
+                conditions.append(knowledge.NovelKnowledgeExtractionRun.id.notin_(exclude_ids))
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeExtractionRun)
+                .where(*conditions)
+                .order_by(knowledge.NovelKnowledgeExtractionRun.gmt_created.asc())
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_project_chapters_with_body(
+        self, project_id: str, *, limit: int, offset: int = 0
+    ) -> Tuple[List[NovelChapter], int]:
+        """List a project's chapters that have a body (current revision set)."""
+
+        async def _query(session: AsyncSession):
+            conditions = [
+                NovelChapter.project_id == project_id,
+                NovelChapter.gmt_deleted.is_(None),
+                NovelChapter.current_revision_id.isnot(None),
+            ]
+            total = await session.scalar(select(func.count(NovelChapter.id)).where(*conditions))
+            result = await session.execute(
+                select(NovelChapter)
+                .where(*conditions)
+                .order_by(NovelChapter.sort_order.asc(), NovelChapter.chapter_number.asc(), NovelChapter.id.asc())
+                .offset(offset)
+                .limit(limit)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def list_extraction_runs(
+        self,
+        project_id: str,
+        *,
+        chapter_id: Optional[str] = None,
+        status=None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelKnowledgeExtractionRun], int]:
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelKnowledgeExtractionRun.project_id == project_id]
+            if chapter_id is not None:
+                conditions.append(knowledge.NovelKnowledgeExtractionRun.chapter_id == chapter_id)
+            if status is not None:
+                conditions.append(knowledge.NovelKnowledgeExtractionRun.status == status)
+            total = await session.scalar(
+                select(func.count(knowledge.NovelKnowledgeExtractionRun.id)).where(*conditions)
+            )
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeExtractionRun)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelKnowledgeExtractionRun.gmt_created.desc(),
+                    knowledge.NovelKnowledgeExtractionRun.id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
 
         return await self._execute_query(_query)

@@ -606,9 +606,7 @@ def test_migration_column_and_constraint_parity_with_orm():
 
         assert _migration_foreign_keys(declared) == _orm_foreign_keys(orm_table), f"{table_name}: foreign keys"
 
-        declared_indexes = {
-            name: spec for (owner, name), spec in operations.indexes.items() if owner == table_name
-        }
+        declared_indexes = {name: spec for (owner, name), spec in operations.indexes.items() if owner == table_name}
         orm_indexes = {
             index.name: {
                 "columns": [column.name for column in index.columns],
@@ -623,12 +621,12 @@ def test_migration_column_and_constraint_parity_with_orm():
             orm_index = orm_indexes[name]
             assert declared_index["columns"] == orm_index["columns"], f"{table_name}.{name}: index columns"
             assert declared_index["unique"] == orm_index["unique"], f"{table_name}.{name}: index uniqueness"
-            assert _normalized(declared_index["postgresql_where"]) == _normalized(
-                orm_index["postgresql_where"]
-            ), f"{table_name}.{name}: postgresql_where"
-            assert _normalized(declared_index["sqlite_where"]) == _normalized(
-                orm_index["sqlite_where"]
-            ), f"{table_name}.{name}: sqlite_where"
+            assert _normalized(declared_index["postgresql_where"]) == _normalized(orm_index["postgresql_where"]), (
+                f"{table_name}.{name}: postgresql_where"
+            )
+            assert _normalized(declared_index["sqlite_where"]) == _normalized(orm_index["sqlite_where"]), (
+                f"{table_name}.{name}: sqlite_where"
+            )
 
     # The two composite UNIQUE keys the migration adds to the M1 tables.
     assert operations.added_unique_constraints == [
