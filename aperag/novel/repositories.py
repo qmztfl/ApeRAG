@@ -48,6 +48,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from aperag.db.models import Collection, CollectionStatus, Document, DocumentStatus
 from aperag.db.repositories.base import AsyncRepositoryProtocol
@@ -4159,12 +4160,15 @@ class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
         project_id: str,
         link_model,
         target_ids: List[str],
+        *,
+        valid_only: bool = False,
     ) -> List[Dict[str, object]]:
         """Batch-load the evidence summaries of many candidates in one query.
 
         Returns one dict per (candidate, evidence) pair. The caller groups by
         ``target_id``; this is what keeps the query count independent of the
-        number of candidates (no N+1).
+        number of candidates (no N+1). ``valid_only`` restricts the result to
+        evidence that is still a current fact (formal knowledge reads).
         """
         if not target_ids:
             return []
@@ -4178,6 +4182,14 @@ class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
             target_column = table.c.relationship_id
 
         async def _query(session: AsyncSession):
+            conditions = [
+                table.c.project_id == project_id,
+                target_column.in_(target_ids),
+                knowledge.NovelEvidence.project_id == project_id,
+                knowledge.NovelEvidence.gmt_deleted.is_(None),
+            ]
+            if valid_only:
+                conditions.append(knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID)
             stmt = (
                 select(
                     target_column.label("target_id"),
@@ -4198,12 +4210,7 @@ class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
                 .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == table.c.evidence_id)
                 .outerjoin(NovelChapter, NovelChapter.id == knowledge.NovelEvidence.chapter_id)
                 .outerjoin(ChapterRevision, ChapterRevision.id == knowledge.NovelEvidence.revision_id)
-                .where(
-                    table.c.project_id == project_id,
-                    target_column.in_(target_ids),
-                    knowledge.NovelEvidence.project_id == project_id,
-                    knowledge.NovelEvidence.gmt_deleted.is_(None),
-                )
+                .where(*conditions)
                 .order_by(
                     target_column.asc(),
                     knowledge.NovelEvidence.gmt_created.asc(),
@@ -4342,6 +4349,553 @@ class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
                 .limit(limit)
             )
             return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+
+# --------------------------------------------------------------------------- #
+# Formal knowledge reads (M2.7.4)
+# --------------------------------------------------------------------------- #
+#: Sorts accepted by :meth:`query_novel_formal_entities`.
+FORMAL_ENTITY_SORTS = ("name_asc", "name_desc", "created_asc", "created_desc")
+
+
+def _formal_entity_conditions(project_id: str, entity=knowledge.NovelEntity):
+    """Conditions that make one entity row a *current formal fact*.
+
+    Confirmed + not soft-deleted + not merged. Evidence validity is added by
+    the caller because entity, alias and relationship reads each anchor it on a
+    different link table.
+    """
+    return [
+        entity.project_id == project_id,
+        entity.gmt_deleted.is_(None),
+        entity.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+        entity.merged_into_entity_id.is_(None),
+    ]
+
+
+def _valid_link_exists(project_id: str, link_model, link_target_column, target_column, *, chapter_id=None):
+    """``EXISTS``: the target still has at least one valid, live evidence link.
+
+    ``VALID`` is the current-fact marker maintained by the invalidation flow; a
+    ``STALE`` / ``INVALIDATED`` evidence row is history and never qualifies.
+    """
+    statement = (
+        select(1)
+        .select_from(link_model)
+        .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == link_model.evidence_id)
+        .where(
+            link_target_column == target_column,
+            link_model.project_id == project_id,
+            knowledge.NovelEvidence.project_id == project_id,
+            knowledge.NovelEvidence.gmt_deleted.is_(None),
+            knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+        )
+    )
+    if chapter_id is not None:
+        statement = statement.where(knowledge.NovelEvidence.chapter_id == chapter_id)
+    return exists(statement)
+
+
+def _formal_endpoint_conditions(project_id: str, entity_id_column):
+    """Conditions that make one relationship endpoint a *visible* formal entity.
+
+    Confirmed, live, non-merged **and** still backed by valid evidence: a
+    relationship must never surface an endpoint that the formal entity query
+    itself would hide.
+    """
+    return [
+        exists(
+            select(1)
+            .where(
+                knowledge.NovelEntity.id == entity_id_column,
+                knowledge.NovelEntity.project_id == project_id,
+                knowledge.NovelEntity.gmt_deleted.is_(None),
+                knowledge.NovelEntity.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+                knowledge.NovelEntity.merged_into_entity_id.is_(None),
+            )
+            .correlate(knowledge.NovelRelationship)
+        ),
+        _valid_link_exists(
+            project_id,
+            knowledge.NovelEntityEvidence,
+            knowledge.NovelEntityEvidence.entity_id,
+            entity_id_column,
+        ),
+    ]
+
+
+class AsyncNovelKnowledgeQueryRepositoryMixin(AsyncRepositoryProtocol):
+    """Project-scoped read queries for formal knowledge and its audit trails.
+
+    Every method here is read-only and filtered to ``CONFIRMED``, live,
+    non-merged rows with valid evidence; candidate rows can never leak into a
+    formal read. Pagination is done in SQL with a stable tie-breaker.
+    """
+
+    async def query_novel_formal_entities(
+        self,
+        project_id: str,
+        *,
+        entity_type=None,
+        keyword: Optional[str] = None,
+        chapter_id: Optional[str] = None,
+        sort: str = "name_asc",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelEntity], int]:
+        conditions = _formal_entity_conditions(project_id)
+        if entity_type is not None:
+            conditions.append(knowledge.NovelEntity.entity_type == entity_type)
+        conditions.append(
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelEntityEvidence,
+                knowledge.NovelEntityEvidence.entity_id,
+                knowledge.NovelEntity.id,
+                chapter_id=chapter_id,
+            )
+        )
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(
+                or_(
+                    knowledge.NovelEntity.name.ilike(pattern),
+                    exists(
+                        select(1)
+                        .select_from(knowledge.NovelEntityAlias)
+                        .where(
+                            knowledge.NovelEntityAlias.entity_id == knowledge.NovelEntity.id,
+                            knowledge.NovelEntityAlias.project_id == project_id,
+                            knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                            knowledge.NovelEntityAlias.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+                            knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+                            knowledge.NovelEntityAlias.alias_text.ilike(pattern),
+                        )
+                        .correlate(knowledge.NovelEntity)
+                    ),
+                )
+            )
+
+        orderings = {
+            "name_asc": (knowledge.NovelEntity.name.asc(), knowledge.NovelEntity.id.asc()),
+            "name_desc": (knowledge.NovelEntity.name.desc(), knowledge.NovelEntity.id.asc()),
+            "created_asc": (knowledge.NovelEntity.gmt_created.asc(), knowledge.NovelEntity.id.asc()),
+            "created_desc": (knowledge.NovelEntity.gmt_created.desc(), knowledge.NovelEntity.id.desc()),
+        }
+        ordering = orderings.get(sort, orderings["name_asc"])
+
+        async def _query(session: AsyncSession):
+            total = await session.scalar(select(func.count(knowledge.NovelEntity.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelEntity)
+                .where(*conditions)
+                .order_by(*ordering)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def get_novel_formal_entity(self, project_id: str, entity_id: str):
+        conditions = _formal_entity_conditions(project_id) + [knowledge.NovelEntity.id == entity_id]
+        conditions.append(
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelEntityEvidence,
+                knowledge.NovelEntityEvidence.entity_id,
+                knowledge.NovelEntity.id,
+            )
+        )
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(select(knowledge.NovelEntity).where(*conditions))
+            return result.scalars().first()
+
+        return await self._execute_query(_query)
+
+    async def count_novel_formal_entity_stats(
+        self, project_id: str, entity_ids: List[str]
+    ) -> Dict[str, Dict[str, int]]:
+        """Alias / relationship / evidence counts of the given formal entities."""
+        if not entity_ids:
+            return {}
+
+        formal_alias_conditions = [
+            knowledge.NovelEntityAlias.project_id == project_id,
+            knowledge.NovelEntityAlias.entity_id.in_(entity_ids),
+            knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+            knowledge.NovelEntityAlias.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+            knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelEntityAliasEvidence,
+                knowledge.NovelEntityAliasEvidence.alias_id,
+                knowledge.NovelEntityAlias.id,
+            ),
+        ]
+        formal_relationship_conditions = [
+            knowledge.NovelRelationship.project_id == project_id,
+            knowledge.NovelRelationship.gmt_deleted.is_(None),
+            knowledge.NovelRelationship.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+            knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelRelationshipEvidence,
+                knowledge.NovelRelationshipEvidence.relationship_id,
+                knowledge.NovelRelationship.id,
+            ),
+            *_formal_endpoint_conditions(project_id, knowledge.NovelRelationship.source_entity_id),
+            *_formal_endpoint_conditions(project_id, knowledge.NovelRelationship.target_entity_id),
+        ]
+        evidence_conditions = [
+            knowledge.NovelEntityEvidence.project_id == project_id,
+            knowledge.NovelEntityEvidence.entity_id.in_(entity_ids),
+            knowledge.NovelEvidence.project_id == project_id,
+            knowledge.NovelEvidence.gmt_deleted.is_(None),
+            knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+        ]
+
+        async def _query(session: AsyncSession):
+            stats: Dict[str, Dict[str, int]] = {
+                entity_id: {"alias_count": 0, "relationship_count": 0, "evidence_count": 0} for entity_id in entity_ids
+            }
+
+            alias_rows = await session.execute(
+                select(knowledge.NovelEntityAlias.entity_id, func.count(knowledge.NovelEntityAlias.id))
+                .where(*formal_alias_conditions)
+                .group_by(knowledge.NovelEntityAlias.entity_id)
+            )
+            for entity_id, count in alias_rows.all():
+                stats.setdefault(entity_id, {})["alias_count"] = int(count or 0)
+
+            for column in (
+                knowledge.NovelRelationship.source_entity_id,
+                knowledge.NovelRelationship.target_entity_id,
+            ):
+                rows = await session.execute(
+                    select(column, func.count(knowledge.NovelRelationship.id))
+                    .where(*formal_relationship_conditions, column.in_(entity_ids))
+                    .group_by(column)
+                )
+                for entity_id, count in rows.all():
+                    stats.setdefault(entity_id, {})["relationship_count"] = stats.get(entity_id, {}).get(
+                        "relationship_count", 0
+                    ) + int(count or 0)
+
+            evidence_rows = await session.execute(
+                select(knowledge.NovelEntityEvidence.entity_id, func.count(knowledge.NovelEvidence.id))
+                .select_from(knowledge.NovelEntityEvidence)
+                .join(knowledge.NovelEvidence, knowledge.NovelEvidence.id == knowledge.NovelEntityEvidence.evidence_id)
+                .where(*evidence_conditions)
+                .group_by(knowledge.NovelEntityEvidence.entity_id)
+            )
+            for entity_id, count in evidence_rows.all():
+                stats.setdefault(entity_id, {})["evidence_count"] = int(count or 0)
+            return stats
+
+        return await self._execute_query(_query)
+
+    async def list_novel_formal_aliases_for_entities(
+        self, project_id: str, entity_ids: List[str], *, limit: int = 200
+    ) -> List[knowledge.NovelEntityAlias]:
+        if not entity_ids:
+            return []
+        conditions = [
+            knowledge.NovelEntityAlias.project_id == project_id,
+            knowledge.NovelEntityAlias.entity_id.in_(entity_ids),
+            knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+            knowledge.NovelEntityAlias.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+            knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelEntityAliasEvidence,
+                knowledge.NovelEntityAliasEvidence.alias_id,
+                knowledge.NovelEntityAlias.id,
+            ),
+        ]
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEntityAlias)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelEntityAlias.entity_id.asc(),
+                    knowledge.NovelEntityAlias.alias_text.asc(),
+                    knowledge.NovelEntityAlias.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def query_novel_formal_relationships(
+        self,
+        project_id: str,
+        *,
+        entity_id: Optional[str] = None,
+        relationship_type: Optional[str] = None,
+        chapter_id: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelRelationship], int]:
+        conditions = [
+            knowledge.NovelRelationship.project_id == project_id,
+            knowledge.NovelRelationship.gmt_deleted.is_(None),
+            knowledge.NovelRelationship.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+            knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelRelationshipEvidence,
+                knowledge.NovelRelationshipEvidence.relationship_id,
+                knowledge.NovelRelationship.id,
+                chapter_id=chapter_id,
+            ),
+            *_formal_endpoint_conditions(project_id, knowledge.NovelRelationship.source_entity_id),
+            *_formal_endpoint_conditions(project_id, knowledge.NovelRelationship.target_entity_id),
+        ]
+        if relationship_type:
+            conditions.append(knowledge.NovelRelationship.relationship_type == relationship_type)
+        if entity_id:
+            conditions.append(
+                or_(
+                    knowledge.NovelRelationship.source_entity_id == entity_id,
+                    knowledge.NovelRelationship.target_entity_id == entity_id,
+                )
+            )
+
+        async def _query(session: AsyncSession):
+            total = await session.scalar(select(func.count(knowledge.NovelRelationship.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelRelationship)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelRelationship.relationship_type.asc(),
+                    knowledge.NovelRelationship.id.asc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def list_novel_formal_relationships_for_entities(
+        self, project_id: str, entity_ids: List[str], *, limit: int = 200
+    ) -> List[knowledge.NovelRelationship]:
+        """Formal relationships that touch at least one of ``entity_ids``.
+
+        Both endpoints are still verified as formal rows: the other side is
+        never inlined unless its entity is confirmed, live and non-merged.
+        """
+        if not entity_ids:
+            return []
+        conditions = [
+            knowledge.NovelRelationship.project_id == project_id,
+            knowledge.NovelRelationship.gmt_deleted.is_(None),
+            knowledge.NovelRelationship.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+            knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+            or_(
+                knowledge.NovelRelationship.source_entity_id.in_(entity_ids),
+                knowledge.NovelRelationship.target_entity_id.in_(entity_ids),
+            ),
+            _valid_link_exists(
+                project_id,
+                knowledge.NovelRelationshipEvidence,
+                knowledge.NovelRelationshipEvidence.relationship_id,
+                knowledge.NovelRelationship.id,
+            ),
+            *_formal_endpoint_conditions(project_id, knowledge.NovelRelationship.source_entity_id),
+            *_formal_endpoint_conditions(project_id, knowledge.NovelRelationship.target_entity_id),
+        ]
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelRelationship)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelRelationship.relationship_type.asc(),
+                    knowledge.NovelRelationship.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def query_novel_review_logs(
+        self,
+        project_id: str,
+        *,
+        entity_id: Optional[str] = None,
+        alias_id: Optional[str] = None,
+        relationship_id: Optional[str] = None,
+        decision=None,
+        reviewer_id: Optional[str] = None,
+        reviewed_from=None,
+        reviewed_to=None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelKnowledgeReviewLog], int]:
+        conditions = [knowledge.NovelKnowledgeReviewLog.project_id == project_id]
+        if entity_id is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.entity_id == entity_id)
+        if alias_id is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.alias_id == alias_id)
+        if relationship_id is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.relationship_id == relationship_id)
+        if decision is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.decision == decision)
+        if reviewer_id is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.reviewed_by == reviewer_id)
+        if reviewed_from is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.reviewed_at >= reviewed_from)
+        if reviewed_to is not None:
+            conditions.append(knowledge.NovelKnowledgeReviewLog.reviewed_at <= reviewed_to)
+
+        async def _query(session: AsyncSession):
+            total = await session.scalar(select(func.count(knowledge.NovelKnowledgeReviewLog.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeReviewLog)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelKnowledgeReviewLog.reviewed_at.desc(),
+                    knowledge.NovelKnowledgeReviewLog.id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def query_novel_merge_logs_for_entity(
+        self, project_id: str, entity_id: str, *, page: int = 1, page_size: int = 20
+    ) -> Tuple[List[knowledge.NovelEntityMergeLog], int]:
+        conditions = [
+            knowledge.NovelEntityMergeLog.project_id == project_id,
+            or_(
+                knowledge.NovelEntityMergeLog.source_entity_id == entity_id,
+                knowledge.NovelEntityMergeLog.target_entity_id == entity_id,
+            ),
+        ]
+
+        async def _query(session: AsyncSession):
+            total = await session.scalar(select(func.count(knowledge.NovelEntityMergeLog.id)).where(*conditions))
+            result = await session.execute(
+                select(knowledge.NovelEntityMergeLog)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelEntityMergeLog.gmt_created.desc(),
+                    knowledge.NovelEntityMergeLog.id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def query_novel_duplicate_name_groups(self, project_id: str, *, limit: int) -> List[Dict[str, object]]:
+        """Pairs of formal entities sharing the same normalized name."""
+        left = aliased(knowledge.NovelEntity)
+        right = aliased(knowledge.NovelEntity)
+        conditions = (
+            _formal_entity_conditions(project_id, left)
+            + _formal_entity_conditions(project_id, right)
+            + [
+                left.id < right.id,
+                left.normalized_name == right.normalized_name,
+                _valid_link_exists(
+                    project_id,
+                    knowledge.NovelEntityEvidence,
+                    knowledge.NovelEntityEvidence.entity_id,
+                    left.id,
+                ),
+                _valid_link_exists(
+                    project_id,
+                    knowledge.NovelEntityEvidence,
+                    knowledge.NovelEntityEvidence.entity_id,
+                    right.id,
+                ),
+            ]
+        )
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(
+                    left.id.label("left_id"),
+                    left.name.label("left_name"),
+                    left.entity_type.label("left_type"),
+                    right.id.label("right_id"),
+                    right.name.label("right_name"),
+                    right.entity_type.label("right_type"),
+                )
+                .where(*conditions)
+                .order_by(left.normalized_name.asc(), left.id.asc(), right.id.asc())
+                .limit(limit)
+            )
+            return [dict(row._mapping) for row in result.all()]
+
+        return await self._execute_query(_query)
+
+    async def query_novel_name_alias_matches(self, project_id: str, *, limit: int) -> List[Dict[str, object]]:
+        """Pairs where one formal entity's confirmed alias equals another's name."""
+        owner = aliased(knowledge.NovelEntity)
+        conditions = (
+            [
+                knowledge.NovelEntityAlias.project_id == project_id,
+                knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                knowledge.NovelEntityAlias.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+                knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+                knowledge.NovelEntity.normalized_name == knowledge.NovelEntityAlias.normalized_alias,
+                knowledge.NovelEntity.id != owner.id,
+                _valid_link_exists(
+                    project_id,
+                    knowledge.NovelEntityAliasEvidence,
+                    knowledge.NovelEntityAliasEvidence.alias_id,
+                    knowledge.NovelEntityAlias.id,
+                ),
+                _valid_link_exists(
+                    project_id,
+                    knowledge.NovelEntityEvidence,
+                    knowledge.NovelEntityEvidence.entity_id,
+                    knowledge.NovelEntity.id,
+                ),
+            ]
+            + _formal_entity_conditions(project_id)
+            + _formal_entity_conditions(project_id, owner)
+        )
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(
+                    knowledge.NovelEntity.id.label("left_id"),
+                    knowledge.NovelEntity.name.label("left_name"),
+                    knowledge.NovelEntity.entity_type.label("left_type"),
+                    owner.id.label("right_id"),
+                    owner.name.label("right_name"),
+                    owner.entity_type.label("right_type"),
+                    knowledge.NovelEntityAlias.alias_text.label("alias_text"),
+                )
+                .select_from(knowledge.NovelEntityAlias)
+                .join(
+                    knowledge.NovelEntity,
+                    knowledge.NovelEntity.normalized_name == knowledge.NovelEntityAlias.normalized_alias,
+                )
+                .join(owner, owner.id == knowledge.NovelEntityAlias.entity_id)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelEntity.normalized_name.asc(),
+                    knowledge.NovelEntity.id.asc(),
+                    owner.id.asc(),
+                )
+                .limit(limit)
+            )
+            return [dict(row._mapping) for row in result.all()]
 
         return await self._execute_query(_query)
 

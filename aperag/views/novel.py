@@ -63,6 +63,17 @@ from aperag.service.novel_knowledge_extraction_run_service import (
     NovelKnowledgeExtractionRunService,
     novel_knowledge_extraction_run_service,
 )
+from aperag.service.novel_knowledge_query_service import (
+    DuplicateSuggestionResult,
+    EntityMergeResult,
+    FormalEntityDetail,
+    FormalEntityListResult,
+    FormalRelationshipListResult,
+    MergeHistoryResult,
+    NovelKnowledgeQueryService,
+    ReviewLogListResult,
+    novel_knowledge_query_service,
+)
 from aperag.service.novel_knowledge_review_service import (
     NovelKnowledgeReviewService,
     novel_knowledge_review_service,
@@ -382,6 +393,11 @@ class NovelRevisionRestoreRequest(BaseModel):
 def get_candidate_query_service() -> NovelKnowledgeCandidateQueryService:
     """FastAPI dependency so tests can bind the service to their session."""
     return novel_knowledge_candidate_query_service
+
+
+def get_knowledge_query_service() -> NovelKnowledgeQueryService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return novel_knowledge_query_service
 
 
 def get_novel_project_service() -> NovelProjectService:
@@ -1621,3 +1637,184 @@ async def get_novel_extraction_run_view(
 ) -> ExtractionRunItem:
     run = await service.get_run(project_id, run_id, str(user.id))
     return _extraction_run_item(run)
+
+
+# --------------------------------------------------------------------------- #
+# Formal knowledge query & governance API (M2.7.4)
+#
+# The existing ``/knowledge/entities|aliases|relationships`` endpoints are the
+# *candidate* review surface. The formal (confirmed) reads therefore live under
+# ``/knowledge/formal/*`` so both contracts stay stable and cannot shadow each
+# other, and ``/knowledge/review-logs`` is a separate read-only audit trail.
+# --------------------------------------------------------------------------- #
+class EntityMergePayload(BaseModel):
+    """Merge request. ``extra="forbid"`` blocks forged identity fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_entity_id: str = Field(..., min_length=1, max_length=24)
+    note: Optional[str] = Field(None, max_length=2000)
+    expected_source_version: Optional[int] = Field(None, ge=1)
+    expected_target_version: Optional[int] = Field(None, ge=1)
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/formal/entities",
+    tags=["novel"],
+    summary="List confirmed novel knowledge entities",
+)
+async def list_formal_entities_view(
+    request: Request,
+    project_id: str,
+    entity_type: Optional[str] = Query(None, description="Filter by entity type"),
+    keyword: Optional[str] = Query(None, description="Match entity name or a confirmed alias"),
+    chapter_id: Optional[str] = Query(None, description="Only entities with valid evidence in this chapter"),
+    sort: str = Query("name_asc", description="name_asc / name_desc / created_asc / created_desc"),
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> FormalEntityListResult:
+    return await service.list_entities(
+        project_id,
+        str(user.id),
+        page=page,
+        page_size=page_size,
+        entity_type=entity_type,
+        keyword=keyword,
+        chapter_id=chapter_id,
+        sort=sort,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/formal/entities/duplicate-suggestions",
+    tags=["novel"],
+    summary="Suggest possible duplicate entities for human review",
+)
+async def list_duplicate_entity_suggestions_view(
+    request: Request,
+    project_id: str,
+    limit: Optional[int] = Query(None, description="Maximum number of suggestions (bounded)"),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> DuplicateSuggestionResult:
+    return await service.list_duplicate_suggestions(project_id, str(user.id), limit=limit)
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/formal/entities/{source_entity_id}/merge",
+    tags=["novel"],
+    summary="Merge a confirmed entity into another confirmed entity",
+)
+async def merge_formal_entity_view(
+    request: Request,
+    project_id: str,
+    source_entity_id: str,
+    payload: EntityMergePayload,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> EntityMergeResult:
+    return await service.merge_entities(
+        project_id,
+        str(user.id),
+        source_entity_id,
+        payload.target_entity_id,
+        note=payload.note,
+        expected_source_version=payload.expected_source_version,
+        expected_target_version=payload.expected_target_version,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/formal/entities/{entity_id}/merge-history",
+    tags=["novel"],
+    summary="Read the append-only merge history of one entity",
+)
+async def list_entity_merge_history_view(
+    request: Request,
+    project_id: str,
+    entity_id: str,
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> MergeHistoryResult:
+    return await service.list_merge_history(project_id, entity_id, str(user.id), page=page, page_size=page_size)
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/formal/entities/{entity_id}",
+    tags=["novel"],
+    summary="Read one confirmed novel knowledge entity with its valid knowledge",
+)
+async def get_formal_entity_detail_view(
+    request: Request,
+    project_id: str,
+    entity_id: str,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> FormalEntityDetail:
+    return await service.get_entity_detail(project_id, entity_id, str(user.id))
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/formal/relationships",
+    tags=["novel"],
+    summary="List confirmed novel knowledge relationships",
+)
+async def list_formal_relationships_view(
+    request: Request,
+    project_id: str,
+    entity_id: Optional[str] = Query(None, description="Only relationships touching this entity"),
+    relationship_type: Optional[str] = Query(None, description="Filter by relationship type"),
+    chapter_id: Optional[str] = Query(None, description="Only relationships with valid evidence in this chapter"),
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> FormalRelationshipListResult:
+    return await service.list_relationships(
+        project_id,
+        str(user.id),
+        page=page,
+        page_size=page_size,
+        entity_id=entity_id,
+        relationship_type=relationship_type,
+        chapter_id=chapter_id,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/review-logs",
+    tags=["novel"],
+    summary="Read the append-only knowledge review history",
+)
+async def list_knowledge_review_logs_view(
+    request: Request,
+    project_id: str,
+    entity_id: Optional[str] = Query(None),
+    alias_id: Optional[str] = Query(None),
+    relationship_id: Optional[str] = Query(None),
+    decision: Optional[str] = Query(None, description="CONFIRM / REJECT"),
+    reviewer_id: Optional[str] = Query(None),
+    reviewed_from: Optional[datetime] = Query(None, description="Inclusive lower bound of reviewed_at"),
+    reviewed_to: Optional[datetime] = Query(None, description="Inclusive upper bound of reviewed_at"),
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeQueryService = Depends(get_knowledge_query_service),
+) -> ReviewLogListResult:
+    return await service.list_review_logs(
+        project_id,
+        str(user.id),
+        page=page,
+        page_size=page_size,
+        entity_id=entity_id,
+        alias_id=alias_id,
+        relationship_id=relationship_id,
+        decision=decision,
+        reviewer_id=reviewer_id,
+        reviewed_from=reviewed_from,
+        reviewed_to=reviewed_to,
+    )

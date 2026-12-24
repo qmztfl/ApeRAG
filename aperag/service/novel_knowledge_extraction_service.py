@@ -843,6 +843,13 @@ class NovelKnowledgeExtractionService:
         for candidate in candidates:
             if candidate.id in claimed_entity_ids:
                 continue
+            if candidate.review_status == KnowledgeReviewStatus.REJECTED:
+                # A rejected candidate must never be re-used implicitly: new
+                # evidence has to reach a fresh CANDIDATE row so a human gets a
+                # real review path (M2.7.4 §7).
+                continue
+            if candidate.merged_into_entity_id is not None or candidate.gmt_deleted is not None:
+                continue
             links = await db_ops.list_links_by_target(candidate.id, project_id)
             if any(link.evidence_id in revision_evidence_ids for link in links):
                 return candidate
