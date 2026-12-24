@@ -83,11 +83,14 @@ class RevisionWriteResult:
     """Outcome of an atomic revision write.
 
     ``status`` is one of the ``REVISION_WRITE_*`` constants. ``revision`` is set
-    for the ``created`` and ``unchanged`` cases.
+    for the ``created`` and ``unchanged`` cases; ``invalidation_job_id`` is set
+    only for ``created`` and names the job that was enqueued in the *same*
+    transaction (the caller must dispatch it after the commit).
     """
 
     status: str
     revision: Optional[ChapterRevision] = None
+    invalidation_job_id: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -201,11 +204,41 @@ class InvalidationApplyResult:
     job: Optional[knowledge.NovelKnowledgeInvalidationJob] = None
     superseded_revision_ids: List[str] = field(default_factory=list)
     evidence_marked_stale: int = 0
+    evidence_preserved: int = 0
+    strategy: Optional[str] = None
     entities_recomputed: int = 0
     entities_flagged_current: int = 0
     entities_cleared: int = 0
     aliases_in_scope: int = 0
     relationships_in_scope: int = 0
+
+
+async def _add_invalidation_job_row(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    chapter_id: str,
+    target_revision_id: str,
+    base_revision_id: Optional[str],
+) -> knowledge.NovelKnowledgeInvalidationJob:
+    """Insert one ``PENDING`` invalidation job in the **caller's** transaction.
+
+    The row is only flushed, never committed here: the revision write and its
+    compensation job must become durable together (and a failure rolls both
+    back). Uniqueness of ``(chapter_id, target_revision_id)`` is guaranteed by
+    the partial unique index and, on the revision-save path, by the fact that
+    ``target_revision_id`` was just created.
+    """
+    job = knowledge.NovelKnowledgeInvalidationJob(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        target_revision_id=target_revision_id,
+        base_revision_id=base_revision_id,
+        status=knowledge.InvalidationJobStatus.PENDING,
+    )
+    session.add(job)
+    await session.flush()
+    return job
 
 
 class AsyncNovelProjectRepositoryMixin(AsyncRepositoryProtocol):
@@ -1160,7 +1193,11 @@ class AsyncChapterRevisionRepositoryMixin(AsyncRepositoryProtocol):
         4. allocate the next ``revision_number`` (safe because the chapter row is
            locked, with the unique constraint as a backstop);
         5. insert the immutable revision, then compare-and-swap
-           ``novel_chapter.current_revision_id``.
+           ``novel_chapter.current_revision_id``;
+        6. insert the knowledge-invalidation job of this body change in the same
+           transaction and return its id (M2.7.5a). A revision is therefore
+           never durable without a recoverable invalidation job, and a failing
+           job insert rolls the revision back.
 
         ``revision_factory`` receives the allocated revision number and must
         return a :class:`ChapterRevision` with all content fields populated;
@@ -1235,11 +1272,21 @@ class AsyncChapterRevisionRepositoryMixin(AsyncRepositoryProtocol):
                 # The chapter changed under us even though we hold a lock; bail out.
                 return RevisionWriteResult(REVISION_WRITE_CONFLICT)
 
+            # Enqueue the compensation job in the same transaction (see the
+            # docstring): it is committed with the revision, never before it.
+            job = await _add_invalidation_job_row(
+                session,
+                project_id=project_id,
+                chapter_id=chapter_id,
+                target_revision_id=revision.id,
+                base_revision_id=current_id,
+            )
+
             # Keep the identity-mapped chapter in sync (a shared session may read
             # ``current_revision_id`` again right after this call).
             await session.refresh(chapter)
             await session.refresh(revision)
-            return RevisionWriteResult(REVISION_WRITE_CREATED, revision)
+            return RevisionWriteResult(REVISION_WRITE_CREATED, revision, job.id)
 
         return await self.execute_with_transaction(_operation)
 
@@ -2772,6 +2819,27 @@ async def _recompute_entity_evidence_flags(session: AsyncSession, project_id: st
     return (flagged.rowcount or 0), (cleared.rowcount or 0)
 
 
+def _invalidation_strategy_value(job, strategy) -> knowledge.InvalidationStrategy:
+    """Normalize the strategy recorded on a finished job.
+
+    A first save replaced nothing, so it is always ``NONE`` regardless of what
+    the caller passed. Otherwise the caller's own decision (``DIFF`` when the
+    diff could map the change precisely, ``CHAPTER`` for the safe fallback) is
+    kept; an unknown value degrades to ``CHAPTER`` instead of failing a whole
+    invalidation run over a bookkeeping field.
+    """
+    if job.base_revision_id is None:
+        return knowledge.InvalidationStrategy.NONE
+    if strategy is None:
+        return knowledge.InvalidationStrategy.CHAPTER
+    if isinstance(strategy, knowledge.InvalidationStrategy):
+        return strategy
+    try:
+        return knowledge.InvalidationStrategy(str(strategy).strip().upper())
+    except ValueError:
+        return knowledge.InvalidationStrategy.CHAPTER
+
+
 class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol):
     async def create_invalidation_job(
         self, job: knowledge.NovelKnowledgeInvalidationJob
@@ -2898,17 +2966,15 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
             if existing is not None:
                 return existing
 
-            job = knowledge.NovelKnowledgeInvalidationJob(
-                project_id=project_id,
-                chapter_id=chapter_id,
-                target_revision_id=target_revision_id,
-                base_revision_id=base_revision_id,
-                status=knowledge.InvalidationJobStatus.PENDING,
-            )
             try:
                 async with session.begin_nested():
-                    session.add(job)
-                    await session.flush()
+                    job = await _add_invalidation_job_row(
+                        session,
+                        project_id=project_id,
+                        chapter_id=chapter_id,
+                        target_revision_id=target_revision_id,
+                        base_revision_id=base_revision_id,
+                    )
             except IntegrityError:
                 existing = (
                     (
@@ -3142,6 +3208,97 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
 
         return await self._execute_query(_query)
 
+    async def list_invalidation_jobs_page(
+        self,
+        project_id: str,
+        *,
+        status=None,
+        chapter_id: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[knowledge.NovelKnowledgeInvalidationJob], int]:
+        """One page of a project's invalidation jobs, newest first (stable order).
+
+        The order is ``gmt_created DESC, id DESC``: ``id`` breaks ties so paging
+        can never return the same job twice (or skip one) when several jobs share
+        a timestamp.
+        """
+
+        async def _query(session: AsyncSession):
+            conditions = [knowledge.NovelKnowledgeInvalidationJob.project_id == project_id]
+            if status is not None:
+                conditions.append(knowledge.NovelKnowledgeInvalidationJob.status == status)
+            if chapter_id is not None:
+                conditions.append(knowledge.NovelKnowledgeInvalidationJob.chapter_id == chapter_id)
+            total = await session.scalar(
+                select(func.count(knowledge.NovelKnowledgeInvalidationJob.id)).where(*conditions)
+            )
+            stmt = (
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(*conditions)
+                .order_by(
+                    knowledge.NovelKnowledgeInvalidationJob.gmt_created.desc(),
+                    knowledge.NovelKnowledgeInvalidationJob.id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all()), int(total or 0)
+
+        return await self._execute_query(_query)
+
+    async def list_stale_pending_invalidation_jobs(
+        self, *, created_before: datetime, limit: int = 20
+    ) -> List[knowledge.NovelKnowledgeInvalidationJob]:
+        """``PENDING`` jobs that were never picked up (lost post-commit dispatch).
+
+        Beat re-publishes them; the bound keeps one scan from flooding the queue.
+        """
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelKnowledgeInvalidationJob)
+                .where(
+                    knowledge.NovelKnowledgeInvalidationJob.status == knowledge.InvalidationJobStatus.PENDING,
+                    knowledge.NovelKnowledgeInvalidationJob.gmt_created <= created_before,
+                )
+                .order_by(
+                    knowledge.NovelKnowledgeInvalidationJob.gmt_created.asc(),
+                    knowledge.NovelKnowledgeInvalidationJob.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_valid_evidence_for_revisions(
+        self, project_id: str, chapter_id: str, revision_ids: List[str]
+    ) -> List[knowledge.NovelEvidence]:
+        """``VALID`` evidence of a chapter anchored on the given revisions.
+
+        Read-only scope input for the invalidation planner: it never writes, and
+        the plan it produces is re-validated (and applied) inside the fenced
+        transaction of :meth:`apply_invalidation_atomic`.
+        """
+        if not revision_ids:
+            return []
+
+        async def _query(session: AsyncSession):
+            result = await session.execute(
+                select(knowledge.NovelEvidence).where(
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.chapter_id == chapter_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+                    knowledge.NovelEvidence.revision_id.in_(revision_ids),
+                )
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
     async def renew_invalidation_job_lease(
         self,
         job_id: str,
@@ -3271,6 +3428,8 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
         lease_token: str,
         *,
         now: Optional[datetime] = None,
+        preserve_evidence_ids: Optional[List[str]] = None,
+        strategy: Optional[str] = None,
     ) -> InvalidationApplyResult:
         """Apply one job's invalidation and mark it ``DONE`` in a single transaction.
 
@@ -3287,14 +3446,17 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
            (only when a previous body actually existed) the chapter's version-less
            mirror-document evidence — writing ``stale_reason`` / ``stale_at`` only.
            Evidence rows, ``quote_hash`` and links are never deleted or rewritten,
-           and later revisions are never touched;
+           and later revisions are never touched. ``preserve_evidence_ids`` (the
+           spans the revision diff proved unchanged, computed by the service
+           outside this transaction) is excluded from the downgrade: those rows
+           stay ``VALID`` because their quoted body text did not change;
         4. recompute ``NovelEntity.has_current_evidence`` for the entities cited by
            this chapter's evidence using the *live* ``current_revision_id``
            (:func:`_recompute_entity_evidence_flags`); aliases / relationships are
            only counted, never re-activated;
-        5. mark the job ``DONE`` with the same lease CAS; a mismatch raises and
-           rolls the whole transaction back, so a stale worker can never commit a
-           partial result.
+        5. mark the job ``DONE`` with the same lease CAS, recording the strategy
+           actually used and both counters; a mismatch raises and rolls the whole
+           transaction back, so a stale worker can never commit a partial result.
         """
         now = now or utc_now()
 
@@ -3328,6 +3490,9 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
             ).first()
             if fenced is None:
                 return InvalidationApplyResult(INVALIDATION_APPLY_LEASE_LOST)
+
+            strategy_value = _invalidation_strategy_value(job, strategy)
+            preserved_ids = sorted({evidence_id for evidence_id in (preserve_evidence_ids or []) if evidence_id})
 
             chapter = (
                 (
@@ -3373,10 +3538,26 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
                 knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
             ]
             evidence_marked_stale = 0
+            evidence_preserved = 0
             if superseded:
+                superseded_scope = [*stale_scope, knowledge.NovelEvidence.revision_id.in_(superseded)]
+                if preserved_ids:
+                    # Count only rows that were really VALID in scope, so the
+                    # counter describes this run and not the caller's input.
+                    evidence_preserved = int(
+                        await session.scalar(
+                            select(func.count(knowledge.NovelEvidence.id)).where(
+                                *superseded_scope, knowledge.NovelEvidence.id.in_(preserved_ids)
+                            )
+                        )
+                        or 0
+                    )
+                conditions = list(superseded_scope)
+                if preserved_ids:
+                    conditions.append(knowledge.NovelEvidence.id.notin_(preserved_ids))
                 result = await session.execute(
                     update(knowledge.NovelEvidence)
-                    .where(*stale_scope, knowledge.NovelEvidence.revision_id.in_(superseded))
+                    .where(*conditions)
                     .values(**stale_values)
                     .execution_options(synchronize_session=False)
                 )
@@ -3414,6 +3595,9 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
                 )
                 .values(
                     status=knowledge.InvalidationJobStatus.DONE,
+                    strategy=strategy_value,
+                    evidence_marked_stale=evidence_marked_stale,
+                    evidence_preserved=evidence_preserved,
                     finished_at=now,
                     last_error=None,
                     next_retry_at=None,
@@ -3432,6 +3616,8 @@ class AsyncNovelKnowledgeInvalidationJobRepositoryMixin(AsyncRepositoryProtocol)
                 job=job,
                 superseded_revision_ids=superseded,
                 evidence_marked_stale=evidence_marked_stale,
+                evidence_preserved=evidence_preserved,
+                strategy=strategy_value.value,
                 entities_recomputed=len(set(entity_ids)),
                 entities_flagged_current=flagged,
                 entities_cleared=cleared,

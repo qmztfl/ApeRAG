@@ -76,6 +76,10 @@ app.conf.beat_schedule = {
         'task': 'config.celery_tasks.recover_novel_extraction_runs_task',
         'schedule': 300.0,  # Run every 5 minutes (bounded re-dispatch)
     },
+    'novel-recover-invalidation-jobs': {
+        'task': 'config.celery_tasks.recover_novel_invalidation_jobs_task',
+        'schedule': 300.0,  # Run every 5 minutes (bounded re-dispatch)
+    },
 }
 
 # Set up task routes if local queue is specified

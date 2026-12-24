@@ -46,6 +46,7 @@ from aperag.novel.repositories import (
     REVISION_WRITE_NOT_FOUND,
 )
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService, chapter_document_sync_service
+from aperag.service.novel_knowledge_invalidation_service import dispatch_invalidation_job
 
 DEFAULT_CONTENT_FORMAT = "markdown"
 DEFAULT_REVISION_PAGE_SIZE = 20
@@ -138,6 +139,12 @@ class ChapterRevisionService:
 
         The expectation is enforced again inside the repository's atomic write,
         not only by the read below.
+
+        Creating a revision also enqueues the chapter's knowledge-invalidation
+        job **in the same transaction** (M2.7.5a), and dispatches it only after
+        that commit. An unchanged body short-circuits above, so it creates
+        neither a revision nor a job, and every body-writing entry point
+        (manual save, import, restore/rollback) goes through this method.
         """
         if content is None:
             content = ""
@@ -212,6 +219,13 @@ class ChapterRevisionService:
             if result.status == REVISION_WRITE_CONFLICT:
                 raise NovelConcurrentModificationException(chapter_id, expected_revision_id)
             return result.revision
+
+        # The revision and its knowledge-invalidation job are committed together
+        # (see ``create_chapter_revision_atomic``). Only now is a worker allowed
+        # to look at the job; a broker failure keeps it ``PENDING`` and the Beat
+        # recovery pass re-publishes it.
+        if result.invalidation_job_id:
+            dispatch_invalidation_job(result.invalidation_job_id)
 
         # The body is durably saved; now best-effort mirrors it into the ApeRAG
         # Document. A failure here must not lose the revision, so the sync marks

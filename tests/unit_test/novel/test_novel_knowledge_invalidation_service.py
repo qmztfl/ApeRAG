@@ -31,9 +31,10 @@ import asyncio
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import event, select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+import aperag.service.novel_knowledge_invalidation_service as invalidation_module
 from aperag.db.models import Base
 from aperag.db.ops import AsyncDatabaseOps
 from aperag.exceptions import (
@@ -45,12 +46,16 @@ from aperag.exceptions import (
     ValidationException,
 )
 from aperag.novel import repositories as novel_repositories
+from aperag.novel.content_store import NovelContentStore
+from aperag.novel.diff import sha256_hex
 from aperag.novel.knowledge_models import (
     AnalysisSource,
     AssertionState,
     EntityAliasType,
     EvidenceValidityStatus,
+    ExtractionRunStatus,
     InvalidationJobStatus,
+    InvalidationStrategy,
     KnowledgeReviewStatus,
     MergeOperationType,
     NovelEntity,
@@ -66,6 +71,8 @@ from aperag.novel.knowledge_models import (
 )
 from aperag.novel.models import ChapterRevision, NovelChapter, NovelProject, RevisionSourceType
 from aperag.novel.repositories import INVALIDATION_APPLY_LEASE_LOST, INVALIDATION_APPLY_NOT_FOUND
+from aperag.objectstore.local import AsyncLocal, LocalConfig
+from aperag.service.chapter_revision_service import ChapterRevisionService
 from aperag.service.novel_entity_service import NovelEntityService
 from aperag.service.novel_knowledge_invalidation_service import (
     INVALIDATION_EXECUTION_DONE,
@@ -74,6 +81,7 @@ from aperag.service.novel_knowledge_invalidation_service import (
     INVALIDATION_EXECUTION_LEASE_LOST,
     INVALIDATION_EXECUTION_NOT_FOUND,
     NovelKnowledgeInvalidationService,
+    run_invalidation_job_task_body,
 )
 from aperag.service.novel_project_service import NovelProjectService
 from aperag.utils.utils import utc_now
@@ -1103,3 +1111,423 @@ async def test_apply_reports_missing_job_and_lost_lease(service, project_service
     with pytest.raises(ValidationException):
         await service.execute_job(job.id, "")
     assert (await service.execute_job("missing-job-id", "token")).status == INVALIDATION_EXECUTION_NOT_FOUND
+
+
+# --------------------------------------------------------------------------- #
+# M2.7.5a: revision save wiring, diff scope, worker and recovery
+# --------------------------------------------------------------------------- #
+
+
+class _NoopDocumentSync:
+    """Keep the revision-save tests hermetic: no mirror Document is written."""
+
+    async def sync_chapter_document(self, **kwargs):
+        return None
+
+
+@pytest.fixture
+def content_store(tmp_path):
+    return NovelContentStore(store=AsyncLocal(LocalConfig(root_dir=str(tmp_path))))
+
+
+async def _make_body_chain(db_ops, content_store, project_id, bodies, number=1):
+    """Create one chapter whose revisions hold real body objects (diff readable)."""
+    chapter = await _make_chapter(db_ops, project_id, number=number)
+    chain = []
+    base_revision_id = None
+    for index, body in enumerate(bodies):
+        content_hash = sha256_hex(body)
+        content_path = await content_store.save_content(project_id, chapter.id, content_hash, "markdown", body)
+        revision = await db_ops.create_chapter_revision(
+            ChapterRevision(
+                chapter_id=chapter.id,
+                revision_number=index + 1,
+                content_hash=content_hash,
+                content_path=content_path,
+                content_format="markdown",
+                word_count=len(body),
+                source_type=RevisionSourceType.MANUAL,
+                base_revision_id=base_revision_id,
+            )
+        )
+        chain.append(revision)
+        base_revision_id = revision.id
+    await _promote_current(db_ops, chapter, chain[-1])
+    return chapter, chain
+
+
+def _span_values(content: str, quote: str, occurrence: int = 0) -> dict:
+    start = -1
+    cursor = 0
+    for _ in range(occurrence + 1):
+        start = content.index(quote, cursor)
+        cursor = start + 1
+    return {
+        "quote": quote,
+        "quote_hash": sha256_hex(quote),
+        "span_start": start,
+        "span_end": start + len(quote),
+    }
+
+
+async def _make_span_evidence(db_ops, project_id, chapter, revision, content, quote, occurrence=0):
+    return await db_ops.create_novel_evidence(
+        NovelEvidence(
+            project_id=project_id,
+            chapter_id=chapter.id,
+            revision_id=revision.id,
+            analysis_source=AnalysisSource.HUMAN_MANUAL,
+            **_span_values(content, quote, occurrence),
+        )
+    )
+
+
+async def _jobs_of_chapter(novel_session, chapter_id):
+    result = await novel_session.execute(
+        select(NovelKnowledgeInvalidationJob).where(NovelKnowledgeInvalidationJob.chapter_id == chapter_id)
+    )
+    return list(result.scalars().all())
+
+
+async def test_save_revision_enqueues_one_job_per_new_revision_and_none_when_unchanged(
+    novel_session, project_service, db_ops, content_store
+):
+    """Revision + job are written together; an identical body creates neither."""
+    revision_service = ChapterRevisionService(
+        session=novel_session,
+        content_store=content_store,
+        document_sync_service=_NoopDocumentSync(),
+    )
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(db_ops, project.id)
+
+    first = await revision_service.save_revision(chapter.id, USER, "第一版正文")
+    jobs = await _jobs_of_chapter(novel_session, chapter.id)
+    assert len(jobs) == 1
+    assert jobs[0].target_revision_id == first.id
+    assert jobs[0].base_revision_id is None
+    assert jobs[0].status == InvalidationJobStatus.PENDING
+    assert jobs[0].project_id == project.id
+
+    second = await revision_service.save_revision(chapter.id, USER, "第二版正文", base_revision_id=first.id)
+    jobs = await _jobs_of_chapter(novel_session, chapter.id)
+    assert len(jobs) == 2
+    by_target = {job.target_revision_id: job for job in jobs}
+    assert by_target[second.id].base_revision_id == first.id
+    assert by_target[second.id].status == InvalidationJobStatus.PENDING
+
+    # Re-saving the current body is not a new version and must not enqueue.
+    unchanged = await revision_service.save_revision(chapter.id, USER, "第二版正文", base_revision_id=second.id)
+    assert unchanged.id == second.id
+    assert len(await _jobs_of_chapter(novel_session, chapter.id)) == 2
+
+    # Rollback always creates a new RESTORE revision, hence its own job.
+    restored = await revision_service.rollback_to_revision(chapter.id, USER, first.id)
+    assert restored.source_type == RevisionSourceType.RESTORE
+    jobs = await _jobs_of_chapter(novel_session, chapter.id)
+    assert len(jobs) == 3
+    by_target = {job.target_revision_id: job for job in jobs}
+    assert by_target[restored.id].base_revision_id == second.id
+
+
+async def test_job_enqueue_failure_rolls_the_revision_back(
+    novel_session, project_service, db_ops, content_store, monkeypatch
+):
+    """A revision is never durable without its invalidation job."""
+    revision_service = ChapterRevisionService(
+        session=novel_session,
+        content_store=content_store,
+        document_sync_service=_NoopDocumentSync(),
+    )
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(db_ops, project.id)
+    chapter_id = chapter.id
+    first = await revision_service.save_revision(chapter_id, USER, "第一版正文")
+    first_id = first.id
+    await novel_session.commit()
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("job insert failed")
+
+    monkeypatch.setattr(novel_repositories, "_add_invalidation_job_row", _boom)
+    with pytest.raises(RuntimeError, match="job insert failed"):
+        await revision_service.save_revision(chapter_id, USER, "第二版正文", base_revision_id=first_id)
+
+    # In production ``execute_with_transaction`` owns this rollback; here the
+    # injected session does, and it must leave nothing of the failed save behind.
+    await novel_session.rollback()
+    assert await novel_session.scalar(select(func.count(ChapterRevision.id))) == 1
+    assert await novel_session.scalar(select(func.count(NovelKnowledgeInvalidationJob.id))) == 1
+    stored_chapter = await _fresh(novel_session, NovelChapter, chapter_id)
+    assert stored_chapter.current_revision_id == first_id
+
+
+async def test_execute_uses_the_diff_to_preserve_only_unchanged_spans(
+    novel_session, project_service, db_ops, content_store
+):
+    """Unchanged evidence stays VALID; changed evidence goes STALE (strategy DIFF)."""
+    service = NovelKnowledgeInvalidationService(session=novel_session, content_store=content_store)
+    project = await _make_project(project_service)
+
+    old_body = "第一行 重复句\n第二行内容\n重复句 收尾"
+    new_body = "第一行 重复句\n第二行内容\n改写后的新内容"
+    chapter, chain = await _make_body_chain(db_ops, content_store, project.id, [old_body, new_body])
+
+    preserved = await _make_span_evidence(db_ops, project.id, chapter, chain[0], old_body, "重复句", occurrence=0)
+    repeated_but_changed = await _make_span_evidence(
+        db_ops, project.id, chapter, chain[0], old_body, "重复句", occurrence=1
+    )
+    removed = await _make_span_evidence(db_ops, project.id, chapter, chain[0], old_body, "收尾")
+
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=chain[1].id, base_revision_id=chain[0].id
+    )
+    _, execution = await _claim_and_execute(service, job.id)
+
+    assert execution.status == INVALIDATION_EXECUTION_DONE
+    assert execution.strategy == InvalidationStrategy.DIFF.value
+    assert execution.evidence_preserved == 1
+    assert execution.evidence_marked_stale == 2
+
+    assert (await _fresh(novel_session, NovelEvidence, preserved.id)).validity_status == EvidenceValidityStatus.VALID
+    for evidence in (repeated_but_changed, removed):
+        stored = await _fresh(novel_session, NovelEvidence, evidence.id)
+        assert stored.validity_status == EvidenceValidityStatus.STALE
+        assert chain[1].id in (stored.stale_reason or "")
+
+    stored_job = await _fresh(novel_session, NovelKnowledgeInvalidationJob, job.id)
+    assert stored_job.status == InvalidationJobStatus.DONE
+    assert stored_job.strategy == InvalidationStrategy.DIFF
+    assert stored_job.evidence_preserved == 1
+    assert stored_job.evidence_marked_stale == 2
+
+
+async def test_execute_falls_back_to_chapter_scope_for_a_large_rewrite(
+    novel_session, project_service, db_ops, content_store
+):
+    service = NovelKnowledgeInvalidationService(session=novel_session, content_store=content_store)
+    project = await _make_project(project_service)
+
+    old_body = "\n".join(f"旧正文第{index}行" for index in range(300))
+    new_body = "\n".join(f"新正文第{index}行" for index in range(5))
+    chapter, chain = await _make_body_chain(db_ops, content_store, project.id, [old_body, new_body])
+    evidence = await _make_span_evidence(db_ops, project.id, chapter, chain[0], old_body, "旧正文第0行")
+
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=chain[1].id, base_revision_id=chain[0].id
+    )
+    _, execution = await _claim_and_execute(service, job.id)
+
+    assert execution.status == INVALIDATION_EXECUTION_DONE
+    assert execution.strategy == InvalidationStrategy.CHAPTER.value
+    stored = await _fresh(novel_session, NovelEvidence, evidence.id)
+    assert stored.validity_status == EvidenceValidityStatus.STALE
+
+
+async def test_execute_falls_back_when_the_body_object_is_unavailable(
+    novel_session, project_service, db_ops, content_store
+):
+    """Missing body objects must degrade to the safe chapter scope, never crash."""
+    service = NovelKnowledgeInvalidationService(session=novel_session, content_store=content_store)
+    project = await _make_project(project_service)
+    chapter, chain = await _make_chapter_chain(db_ops, project.id, revisions=2)
+    evidence = await _make_revision_evidence(db_ops, project.id, chapter, chain[0], "no-body")
+
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=chain[1].id, base_revision_id=chain[0].id
+    )
+    _, execution = await _claim_and_execute(service, job.id)
+
+    assert execution.status == INVALIDATION_EXECUTION_DONE
+    assert execution.strategy == InvalidationStrategy.CHAPTER.value
+    assert (await _fresh(novel_session, NovelEvidence, evidence.id)).validity_status == EvidenceValidityStatus.STALE
+
+
+async def test_invalidation_keeps_other_chapters_and_other_evidence_valid(
+    service, project_service, entity_service, db_ops, novel_session
+):
+    """One changed chapter must never invalidate another chapter's evidence."""
+    project = await _make_project(project_service)
+    changed_chapter, changed_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=1)
+    other_chapter, other_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=2)
+
+    changed_evidence = await _make_revision_evidence(db_ops, project.id, changed_chapter, changed_chain[0], "changed")
+    other_evidence = await _make_revision_evidence(db_ops, project.id, other_chapter, other_chain[1], "other")
+    entity = await _make_entity(entity_service, project.id, "跨章节实体")
+    await _link_entity_evidence(db_ops, project.id, entity.id, changed_evidence.id)
+    await _link_entity_evidence(db_ops, project.id, entity.id, other_evidence.id)
+
+    job = await service.enqueue_invalidation(
+        project.id,
+        USER,
+        chapter_id=changed_chapter.id,
+        target_revision_id=changed_chain[1].id,
+        base_revision_id=changed_chain[0].id,
+    )
+    _, execution = await _claim_and_execute(service, job.id)
+
+    assert execution.status == INVALIDATION_EXECUTION_DONE
+    assert (await _fresh(novel_session, NovelEvidence, changed_evidence.id)).validity_status == (
+        EvidenceValidityStatus.STALE
+    )
+    assert (await _fresh(novel_session, NovelEvidence, other_evidence.id)).validity_status == (
+        EvidenceValidityStatus.VALID
+    )
+    # The entity still has a valid basis, so the knowledge is not lost.
+    stored_entity = await _fresh(novel_session, NovelEntity, entity.id)
+    assert stored_entity.review_status == KnowledgeReviewStatus.CANDIDATE
+    assert stored_entity.merged_into_entity_id is None
+
+
+async def test_run_invalidation_job_task_body_settles_the_addressed_job(
+    service, project_service, db_ops, novel_session
+):
+    project = await _make_project(project_service)
+    chapter, chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=1)
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=chain[1].id, base_revision_id=chain[0].id
+    )
+
+    payload = await run_invalidation_job_task_body(novel_session, job.id)
+    assert payload["processed"] == 1
+    assert payload["executions"][0]["job_id"] == job.id
+    assert payload["executions"][0]["status"] == INVALIDATION_EXECUTION_DONE
+    assert (await _fresh(novel_session, NovelKnowledgeInvalidationJob, job.id)).status == InvalidationJobStatus.DONE
+
+    # A duplicate delivery cannot re-run a DONE job.
+    again = await run_invalidation_job_task_body(novel_session, job.id)
+    assert again["processed"] == 0
+    assert again["executions"][0]["status"] == "not_claimed"
+
+    # Batch mode drains what is claimable and stops when nothing is left.
+    other_chapter, other_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=2)
+    await service.enqueue_invalidation(
+        project.id,
+        USER,
+        chapter_id=other_chapter.id,
+        target_revision_id=other_chain[1].id,
+        base_revision_id=other_chain[0].id,
+    )
+    batch = await run_invalidation_job_task_body(novel_session, max_jobs=5)
+    assert batch["processed"] == 1
+    assert batch["executions"][0]["job_id"] == (await _jobs_of_chapter(novel_session, other_chapter.id))[0].id
+
+
+async def test_recover_stale_jobs_redispatch_only_claimable_jobs(
+    service, project_service, db_ops, novel_session, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(invalidation_module, "dispatch_invalidation_job", lambda job_id: calls.append(job_id))
+    project = await _make_project(project_service)
+
+    expired_chapter, expired_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=1)
+    expired = await service.enqueue_invalidation(
+        project.id,
+        USER,
+        chapter_id=expired_chapter.id,
+        target_revision_id=expired_chain[1].id,
+        base_revision_id=expired_chain[0].id,
+    )
+    await service.claim_job(expired.id)
+    await novel_session.execute(
+        update(NovelKnowledgeInvalidationJob)
+        .where(NovelKnowledgeInvalidationJob.id == expired.id)
+        .values(lease_expires_at=utc_now() - timedelta(minutes=5))
+    )
+
+    live_chapter, live_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=2)
+    live = await service.enqueue_invalidation(
+        project.id,
+        USER,
+        chapter_id=live_chapter.id,
+        target_revision_id=live_chain[1].id,
+        base_revision_id=live_chain[0].id,
+    )
+    assert await service.claim_job(live.id) is not None
+
+    done_chapter, done_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=3)
+    done = await service.enqueue_invalidation(
+        project.id,
+        USER,
+        chapter_id=done_chapter.id,
+        target_revision_id=done_chain[1].id,
+        base_revision_id=done_chain[0].id,
+    )
+    await _claim_and_execute(service, done.id)
+
+    pending_chapter, pending_chain = await _make_chapter_chain(db_ops, project.id, revisions=2, number=4)
+    pending = await service.enqueue_invalidation(
+        project.id,
+        USER,
+        chapter_id=pending_chapter.id,
+        target_revision_id=pending_chain[1].id,
+        base_revision_id=pending_chain[0].id,
+    )
+    await novel_session.execute(
+        update(NovelKnowledgeInvalidationJob)
+        .where(NovelKnowledgeInvalidationJob.id == pending.id)
+        .values(gmt_created=utc_now() - timedelta(hours=1))
+    )
+
+    summary = await service.recover_stale_jobs(limit=10)
+
+    assert summary == {"reclaimed": 1, "redispatched": 2, "stale_pending": 1}
+    assert set(calls) == {expired.id, pending.id}
+    assert (await _fresh(novel_session, NovelKnowledgeInvalidationJob, expired.id)).status == (
+        InvalidationJobStatus.PENDING
+    )
+    assert (await _fresh(novel_session, NovelKnowledgeInvalidationJob, live.id)).status == (
+        InvalidationJobStatus.RUNNING
+    )
+    assert (await _fresh(novel_session, NovelKnowledgeInvalidationJob, done.id)).status == InvalidationJobStatus.DONE
+    assert (await _fresh(novel_session, NovelKnowledgeInvalidationJob, pending.id)).status == (
+        InvalidationJobStatus.PENDING
+    )
+
+
+async def test_manual_retry_dispatches_the_requeued_job(service, project_service, db_ops, novel_session, monkeypatch):
+    calls = []
+    monkeypatch.setattr(invalidation_module, "dispatch_invalidation_job", lambda job_id: calls.append(job_id))
+    project = await _make_project(project_service)
+    chapter, chain = await _make_chapter_chain(db_ops, project.id, revisions=2)
+    job = await db_ops.create_invalidation_job(
+        NovelKnowledgeInvalidationJob(
+            project_id=project.id,
+            chapter_id=chapter.id,
+            target_revision_id=chain[1].id,
+            base_revision_id=chain[0].id,
+            status=InvalidationJobStatus.FAILED,
+            attempt_count=5,
+            last_error="boom",
+        )
+    )
+
+    retried = await service.retry_failed_job(job.id, USER)
+
+    assert retried.status == InvalidationJobStatus.PENDING
+    assert calls == [job.id]
+
+
+async def test_incremental_extraction_starts_from_the_new_revision(service, project_service, db_ops, novel_session):
+    project = await _make_project(project_service)
+    chapter, chain = await _make_chapter_chain(db_ops, project.id, revisions=2)
+    job = await service.enqueue_invalidation(
+        project.id, USER, chapter_id=chapter.id, target_revision_id=chain[1].id, base_revision_id=chain[0].id
+    )
+
+    with pytest.raises(NovelInvalidOperationException):
+        await service.trigger_incremental_extraction(project.id, job.id, USER)
+
+    await _claim_and_execute(service, job.id)
+
+    first = await service.trigger_incremental_extraction(project.id, job.id, USER)
+    assert first.created is True
+    assert first.run.chapter_id == chapter.id
+    assert first.run.revision_id == chain[1].id
+    assert first.run.status == ExtractionRunStatus.PENDING
+
+    # Idempotent: the same revision/config reuses the run instead of re-calling
+    # the model, and nothing is auto-confirmed.
+    second = await service.trigger_incremental_extraction(project.id, job.id, USER)
+    assert second.created is False
+    assert second.run.id == first.run.id

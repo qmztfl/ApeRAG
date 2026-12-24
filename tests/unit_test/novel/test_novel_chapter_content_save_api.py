@@ -31,6 +31,7 @@ from aperag.exception_handlers import register_exception_handlers
 from aperag.exceptions import NovelConcurrentModificationException
 from aperag.novel.content_store import NovelContentStore
 from aperag.novel.diff import sha256_hex
+from aperag.novel.knowledge_models import InvalidationJobStatus, NovelKnowledgeInvalidationJob
 from aperag.novel.models import ChapterRevision
 from aperag.objectstore.local import AsyncLocal, LocalConfig
 from aperag.service.chapter_document_sync_service import ChapterDocumentSyncService
@@ -131,6 +132,13 @@ async def _make_chapter(chapter_service, project_id, user_id=USER, title="Chapte
 
 async def _revision_count(novel_session) -> int:
     return await novel_session.scalar(select(func.count(ChapterRevision.id)))
+
+
+async def _invalidation_jobs(novel_session, chapter_id) -> list[NovelKnowledgeInvalidationJob]:
+    result = await novel_session.execute(
+        select(NovelKnowledgeInvalidationJob).where(NovelKnowledgeInvalidationJob.chapter_id == chapter_id)
+    )
+    return list(result.scalars().all())
 
 
 # --------------------------------------------------------------------------- #
@@ -478,3 +486,78 @@ async def test_save_does_not_leak_storage_paths(client, app, project_service, ch
     assert revision is not None
     assert revision.content_path not in response.text
     assert "content_path" not in response.json()
+
+
+# --------------------------------------------------------------------------- #
+# Knowledge invalidation job enqueue (M2.7.5a)
+# --------------------------------------------------------------------------- #
+async def test_save_enqueues_one_job_per_revision_and_skips_unchanged_bodies(
+    client, app, project_service, chapter_service, revision_service, novel_session
+):
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(chapter_service, project.id)
+    _login(app)
+
+    first = await client.post(_content_path(project.id, chapter.id), json=_payload("第一版正文", None))
+    assert first.status_code == 200
+    first_revision_id = first.json()["revision_id"]
+
+    jobs = await _invalidation_jobs(novel_session, chapter.id)
+    assert len(jobs) == 1
+    assert jobs[0].target_revision_id == first_revision_id
+    assert jobs[0].base_revision_id is None
+    assert jobs[0].project_id == project.id
+    assert jobs[0].status == InvalidationJobStatus.PENDING
+
+    second = await client.post(_content_path(project.id, chapter.id), json=_payload("第二版正文", first_revision_id))
+    assert second.status_code == 200
+    second_revision_id = second.json()["revision_id"]
+    jobs = await _invalidation_jobs(novel_session, chapter.id)
+    assert len(jobs) == 2
+    assert {job.target_revision_id for job in jobs} == {first_revision_id, second_revision_id}
+    newest = next(job for job in jobs if job.target_revision_id == second_revision_id)
+    assert newest.base_revision_id == first_revision_id
+
+    # Re-saving the current body creates neither a revision nor a job.
+    unchanged = await client.post(
+        _content_path(project.id, chapter.id), json=_payload("第二版正文", second_revision_id)
+    )
+    assert unchanged.status_code == 200
+    assert unchanged.json()["revision_id"] == second_revision_id
+    assert await _revision_count(novel_session) == 2
+    assert len(await _invalidation_jobs(novel_session, chapter.id)) == 2
+
+
+async def test_rollback_enqueues_a_job_for_the_restore_revision(
+    client, app, project_service, chapter_service, revision_service, novel_session
+):
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(chapter_service, project.id)
+    _login(app)
+
+    first = await revision_service.save_revision(chapter.id, USER, "第一版正文")
+    second = await revision_service.save_revision(chapter.id, USER, "第二版正文", base_revision_id=first.id)
+
+    restored = await revision_service.rollback_to_revision(chapter.id, USER, first.id)
+
+    jobs = await _invalidation_jobs(novel_session, chapter.id)
+    assert len(jobs) == 3
+    restored_job = next(job for job in jobs if job.target_revision_id == restored.id)
+    assert restored_job.base_revision_id == second.id
+    assert restored_job.status == InvalidationJobStatus.PENDING
+
+
+async def test_chapter_soft_delete_neither_creates_nor_cancels_invalidation_jobs(
+    project_service, chapter_service, revision_service, novel_session
+):
+    """Soft delete keeps the revision history and the already enqueued job."""
+    project = await _make_project(project_service)
+    chapter = await _make_chapter(chapter_service, project.id)
+    await revision_service.save_revision(chapter.id, USER, "待删除章节正文")
+
+    await chapter_service.delete_chapter(chapter.id, USER)
+
+    jobs = await _invalidation_jobs(novel_session, chapter.id)
+    assert len(jobs) == 1
+    assert jobs[0].status == InvalidationJobStatus.PENDING
+    assert await _revision_count(novel_session) == 1

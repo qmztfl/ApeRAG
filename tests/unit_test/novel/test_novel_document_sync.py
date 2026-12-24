@@ -69,6 +69,9 @@ SYNC_TABLES = [
     "novel_chapter",
     "chapter_revision",
     "novel_import_job",
+    # Saving a body revision now enqueues its invalidation job in the same
+    # transaction (M2.7.5a), so the table must exist here too.
+    "novel_knowledge_invalidation_job",
     # The mirror Document lives in the core ApeRAG tables.
     "collection",
     "document",

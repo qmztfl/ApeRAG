@@ -133,6 +133,23 @@ class InvalidationJobStatus(str, Enum):
     FAILED = "FAILED"
 
 
+class InvalidationStrategy(str, Enum):
+    """How a finished invalidation job decided which evidence to invalidate (M2.7.5a).
+
+    ``NONE`` means the job replaced nothing (a chapter's first save), ``DIFF``
+    means the scope came from the revision diff (only evidence whose span was
+    touched by the body change went ``STALE``) and ``CHAPTER`` is the safe
+    fallback used whenever a reliable mapping is impossible (missing body
+    object, broken diff, or a rewrite large enough that per-span mapping is not
+    trustworthy): every ``VALID`` evidence of the superseded revisions goes
+    ``STALE``.
+    """
+
+    NONE = "NONE"
+    DIFF = "DIFF"
+    CHAPTER = "CHAPTER"
+
+
 class ExtractionRunStatus(str, Enum):
     """Lifecycle of one persisted knowledge-extraction run (M2.7.2).
 
@@ -823,6 +840,13 @@ class NovelKnowledgeInvalidationJob(Base):
     lease_expires_at = Column(DateTime(timezone=True), nullable=True, index=True)  # Lease for crash recovery
     started_at = Column(DateTime(timezone=True), nullable=True)
     finished_at = Column(DateTime(timezone=True), nullable=True)
+    # M2.7.5a: what the finished job actually did. ``strategy`` records whether the
+    # scope was computed exactly from the revision diff or fell back to the whole
+    # chapter body; the two counters are the observable outcome (they are written
+    # together with ``DONE`` so they can never disagree with the evidence rows).
+    strategy = Column(EnumColumn(InvalidationStrategy), nullable=True)
+    evidence_marked_stale = Column(Integer, nullable=False, default=0)
+    evidence_preserved = Column(Integer, nullable=False, default=0)
     gmt_created = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     gmt_updated = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
 

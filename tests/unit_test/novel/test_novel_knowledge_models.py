@@ -510,11 +510,70 @@ class _CapturingOperations:
         pass
 
 
+class _ColumnOnlyOperations(_CapturingOperations):
+    """Records only the ``add_column`` calls of a later, additive migration.
+
+    The M2.2 migration declares the base knowledge schema; every milestone after
+    it may only *add* columns to those tables (never rebuild them), so the parity
+    assertion has to include those additions. Running the later migrations on
+    this stub keeps the comparison declaration-only: creating/dropping tables and
+    indexes is ignored, a column addition is merged into the captured schema.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.added_columns = {}
+
+    def create_table(self, name, *args, **kwargs):
+        pass
+
+    def create_index(self, *args, **kwargs):
+        pass
+
+    def create_unique_constraint(self, *args, **kwargs):
+        pass
+
+    def add_column(self, table_name, column, *args, **kwargs):
+        self.added_columns.setdefault(table_name, []).append(column)
+
+
+def _load_migration_chain(base_revision):
+    """Load the linear migration chain that follows ``base_revision``, in order."""
+    versions_dir = Path(aperag.__file__).parent / "migration" / "versions"
+    modules = {}
+    for path in sorted(versions_dir.glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        spec = importlib.util.spec_from_file_location(f"novel_migration_{path.stem}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules[getattr(module, "revision", None)] = module
+
+    chain = []
+    current = base_revision
+    while True:
+        children = [module for module in modules.values() if getattr(module, "down_revision", None) == current]
+        assert len(children) <= 1, f"branching migrations after {current}"
+        if not children:
+            return chain
+        chain.append(children[0])
+        current = children[0].revision
+
+
 def _capture_migration_schema():
     module = _load_migration_module()
     operations = _CapturingOperations()
     module.op = operations
     module.upgrade()
+
+    # Merge the columns added by the later additive migrations (e.g. the M2.7.5a
+    # invalidation-job strategy counters) so the parity check covers them too.
+    for later in _load_migration_chain(MIGRATION_REVISION):
+        stub = _ColumnOnlyOperations()
+        later.op = stub
+        later.upgrade()
+        for table_name, columns in stub.added_columns.items():
+            operations.tables.setdefault(table_name, []).extend(columns)
     return operations
 
 

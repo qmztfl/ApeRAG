@@ -22,7 +22,7 @@ import difflib
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Set, Tuple
 
 # Matches CJK unified ideographs (and common extensions) so that Chinese
 # characters can be counted one-by-one instead of being treated as one word.
@@ -113,3 +113,105 @@ def compute_diff(old_text: str, new_text: str, old_label: str = "old", new_label
         changed=old_text != new_text,
         hunks=hunks,
     )
+
+
+#: ``@@ -old_start[,old_count] +new_start[,new_count] @@`` (unified diff header).
+_HUNK_HEADER_PATTERN = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _line_offsets(text: str) -> List[int]:
+    """Character offset of every line boundary in ``text`` (plus the length).
+
+    ``splitlines()`` and ``splitlines(keepends=True)`` yield the same number of
+    lines, so ``len(offsets) == len(text.splitlines()) + 1`` and the last entry
+    is ``len(text)``. That makes it safe to mix line numbers taken from
+    :func:`compute_diff` (which splits without endings) with the offsets built
+    here.
+    """
+    offsets = [0]
+    total = 0
+    for line in text.splitlines(keepends=True):
+        total += len(line)
+        offsets.append(total)
+    return offsets
+
+
+def compute_changed_old_lines(diff: RevisionDiff) -> Set[int]:
+    """Zero-based old line numbers that a unified diff marks as removed/replaced.
+
+    Only the diff output is used: context lines keep their old line number,
+    removed (``-``) and replaced lines advance it, added (``+``) lines do not
+    exist in the old body. Lines outside every hunk are unchanged by definition.
+    """
+    changed: Set[int] = set()
+    for hunk in diff.hunks:
+        match = _HUNK_HEADER_PATTERN.match(hunk.get("header") or "")
+        if match is None:  # pragma: no cover - defensively ignore malformed hunks
+            continue
+        old_lineno = max(int(match.group(1)) - 1, 0)
+        for line in hunk.get("lines") or []:
+            if line.startswith("\\"):  # "\ No newline at end of file"
+                continue
+            if line.startswith("-"):
+                changed.add(old_lineno)
+                old_lineno += 1
+            elif line.startswith("+"):
+                continue
+            else:  # context line (" ")
+                old_lineno += 1
+    return changed
+
+
+def compute_unchanged_spans(old_text: str, new_text: str) -> List[Tuple[int, int]]:
+    """Character spans of ``old_text`` that the body change did not touch.
+
+    The spans are ``[start, end)`` offsets in the **old** body, derived from the
+    unified diff of :func:`compute_diff`: a line that only appears as context (or
+    lies outside every hunk) is unchanged, and adjacent unchanged lines are
+    merged into one span. Evidence whose whole ``[span_start, span_end)`` sits
+    inside one of these spans maps reliably onto the new body; everything else
+    (changed, deleted or unmappable) is affected by the change.
+    """
+    old_text = old_text or ""
+    new_text = new_text or ""
+    diff = compute_diff(old_text, new_text)
+    if not diff.changed:
+        return [(0, len(old_text))]
+
+    changed = compute_changed_old_lines(diff)
+    offsets = _line_offsets(old_text)
+    line_count = len(offsets) - 1
+
+    spans: List[Tuple[int, int]] = []
+    run_start = None
+    for index in range(line_count):
+        if index in changed:
+            if run_start is not None:
+                spans.append((offsets[run_start], offsets[index]))
+                run_start = None
+            continue
+        if run_start is None:
+            run_start = index
+    if run_start is not None:
+        spans.append((offsets[run_start], offsets[line_count]))
+    return spans
+
+
+def is_large_rewrite(
+    diff: RevisionDiff,
+    new_text: str,
+    *,
+    ratio: float = 0.5,
+    minimum_changed_lines: int = 200,
+) -> bool:
+    """``True`` when a per-span mapping is not trustworthy (massive rewrite).
+
+    A large rewrite is invalidated at chapter granularity instead of trying to
+    map hundreds of spans: the change touches at least ``minimum_changed_lines``
+    lines *and* at least ``ratio`` of the new body. Small chapters therefore keep
+    the precise strategy even when they are rewritten completely, while a long
+    chapter that lost most of its content falls back safely.
+    """
+    changed_lines = diff.added_lines + diff.removed_lines
+    new_lines = max(len((new_text or "").splitlines()), 1)
+    return changed_lines >= minimum_changed_lines and changed_lines >= ratio * new_lines

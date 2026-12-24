@@ -1095,3 +1095,59 @@ def recover_novel_extraction_runs_task():
         logger.error(f"Novel extraction run recovery failed: {e}", exc_info=True)
         raise
 
+
+@current_app.task
+def run_novel_invalidation_job_task(job_id: str = None):
+    """Execute novel knowledge-invalidation jobs (M2.7.5a).
+
+    Two delivery shapes, both fenced by the job row: an explicit ``job_id`` (the
+    post-commit dispatch of a revision save / manual retry) processes exactly
+    that job, while an empty argument drains a bounded batch of claimable jobs.
+    A duplicate delivery simply fails the claim CAS and exits.
+    """
+    try:
+        async def execute():
+            from aperag.novel.content_store import novel_content_store
+            from aperag.service.novel_knowledge_invalidation_service import (
+                run_invalidation_job_task_body,
+            )
+
+            async with _new_async_session() as session:
+                return await run_invalidation_job_task_body(
+                    session, job_id, content_store=novel_content_store
+                )
+
+        import asyncio
+        result = asyncio.run(execute())
+        logger.info(f"Novel invalidation job run completed: {result}")
+        return result
+    except Exception as e:
+        logger.error(f"Novel invalidation job run failed: {e}", exc_info=True)
+        raise
+
+
+@current_app.task
+def recover_novel_invalidation_jobs_task():
+    """Periodic task that reclaims expired / never-dispatched invalidation jobs.
+
+    Deliberately separate from ``recover_novel_extraction_runs_task``: each pass
+    only touches its own table, so a burst of one kind of work cannot starve the
+    other. Bounded, and only genuinely claimable rows are re-published.
+    """
+    try:
+        async def execute():
+            from aperag.service.novel_knowledge_invalidation_service import (
+                NovelKnowledgeInvalidationService,
+            )
+
+            service = NovelKnowledgeInvalidationService()
+            return await service.recover_stale_jobs()
+
+        import asyncio
+        result = asyncio.run(execute())
+        logger.info(f"Novel invalidation job recovery completed: {result}")
+        return result
+    except Exception as e:
+        logger.error(f"Novel invalidation job recovery failed: {e}", exc_info=True)
+        raise
+

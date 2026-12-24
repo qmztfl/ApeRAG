@@ -16,7 +16,15 @@
 
 import hashlib
 
-from aperag.novel.diff import RevisionDiff, compute_diff, count_words, sha256_hex
+from aperag.novel.diff import (
+    RevisionDiff,
+    compute_changed_old_lines,
+    compute_diff,
+    compute_unchanged_spans,
+    count_words,
+    is_large_rewrite,
+    sha256_hex,
+)
 
 
 def test_sha256_hex_matches_hashlib():
@@ -385,3 +393,53 @@ def test_revision_diff_to_dict_serializes_empty_hunks_as_a_list():
 
     assert payload["hunks"] == []
     assert payload["changed"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Incremental invalidation helpers (M2.7.5a)
+# --------------------------------------------------------------------------- #
+def test_compute_unchanged_spans_maps_line_numbers_to_old_offsets():
+    old = "第一行\n第二行\n第三行"
+    new = "第一行\n第二行\n第三行改"
+
+    spans = compute_unchanged_spans(old, new)
+
+    # Everything before the edited last line is unchanged: "第一行\n第二行\n".
+    assert spans == [(0, old.index("第三行"))]
+    assert old[spans[0][0] : spans[0][1]] == "第一行\n第二行\n"
+
+
+def test_compute_unchanged_spans_returns_whole_body_when_identical():
+    assert compute_unchanged_spans("同一段正文", "同一段正文") == [(0, len("同一段正文"))]
+
+
+def test_compute_unchanged_spans_never_maps_a_repeated_quote_to_a_changed_line():
+    old = "重复句\n中间行\n重复句 结尾"
+    new = "重复句\n中间行\n完全改写"
+
+    spans = compute_unchanged_spans(old, new)
+
+    # The unchanged span covers lines 1-2 only; the second "重复句" lives in the
+    # changed line and must stay outside it, even though the text is identical.
+    second = old.index("重复句", old.index("重复句") + 1)
+    assert spans == [(0, old.index("重复句 结尾"))]
+    assert second >= spans[0][1]
+
+
+def test_compute_changed_old_lines_uses_hunk_headers():
+    old = "a\nb\nc"
+    new = "a\nB\nc"
+
+    changed = compute_changed_old_lines(compute_diff(old, new))
+
+    assert changed == {1}
+
+
+def test_is_large_rewrite_requires_both_size_and_ratio():
+    old = "\n".join(f"旧行{index}" for index in range(300))
+    new = "\n".join(f"新行{index}" for index in range(5))
+    assert is_large_rewrite(compute_diff(old, new), new) is True
+
+    small_old = "甲\n乙"
+    small_new = "丙\n丁"
+    assert is_large_rewrite(compute_diff(small_old, small_new), small_new) is False

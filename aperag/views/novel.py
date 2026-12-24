@@ -38,7 +38,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aperag.db.models import User
-from aperag.exceptions import NovelRevisionNotFoundException, NovelVolumeNotFoundException
+from aperag.exceptions import (
+    NovelInvalidationJobNotFoundException,
+    NovelRevisionNotFoundException,
+    NovelVolumeNotFoundException,
+)
 from aperag.service.chapter_document_sync_service import (
     ChapterDocumentSyncService,
     chapter_document_sync_service,
@@ -62,6 +66,10 @@ from aperag.service.novel_knowledge_candidate_query_service import (
 from aperag.service.novel_knowledge_extraction_run_service import (
     NovelKnowledgeExtractionRunService,
     novel_knowledge_extraction_run_service,
+)
+from aperag.service.novel_knowledge_invalidation_service import (
+    NovelKnowledgeInvalidationService,
+    novel_knowledge_invalidation_service,
 )
 from aperag.service.novel_knowledge_query_service import (
     DuplicateSuggestionResult,
@@ -1818,3 +1826,177 @@ async def list_knowledge_review_logs_view(
         reviewed_from=reviewed_from,
         reviewed_to=reviewed_to,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Knowledge invalidation jobs & incremental extraction (M2.7.5a)
+#
+# A body save creates (same transaction) one invalidation job; these endpoints
+# are the read/retry surface of those jobs. They never expose the worker lease
+# token (fencing is internal) and never accept an identity from the client.
+# --------------------------------------------------------------------------- #
+class InvalidationJobItem(BaseModel):
+    """Observable state of one knowledge-invalidation job.
+
+    ``lease_token`` / ``lease_expires_at`` are deliberately absent: the lease is
+    the worker's fencing token and must never leak to a client.
+    """
+
+    id: str
+    project_id: str
+    chapter_id: str
+    target_revision_id: str
+    base_revision_id: Optional[str] = None
+    status: str
+    strategy: Optional[str] = None
+    evidence_marked_stale: int
+    evidence_preserved: int
+    attempt_count: int
+    max_attempts: int
+    last_error: Optional[str] = None
+    next_retry_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    gmt_created: datetime
+    gmt_updated: datetime
+
+
+class InvalidationJobListResult(BaseModel):
+    items: list[InvalidationJobItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class InvalidationExtractionRequest(BaseModel):
+    """Optional prompt override of the incremental extraction trigger."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_version: Optional[str] = Field(None, max_length=32)
+
+
+def get_invalidation_service() -> NovelKnowledgeInvalidationService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return novel_knowledge_invalidation_service
+
+
+def _invalidation_job_item(job) -> InvalidationJobItem:
+    return InvalidationJobItem(
+        id=job.id,
+        project_id=job.project_id,
+        chapter_id=job.chapter_id,
+        target_revision_id=job.target_revision_id,
+        base_revision_id=job.base_revision_id,
+        status=_enum_value(job.status),
+        strategy=_enum_value(job.strategy),
+        evidence_marked_stale=job.evidence_marked_stale or 0,
+        evidence_preserved=job.evidence_preserved or 0,
+        attempt_count=job.attempt_count,
+        max_attempts=job.max_attempts,
+        last_error=job.last_error,
+        next_retry_at=job.next_retry_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        gmt_created=job.gmt_created,
+        gmt_updated=job.gmt_updated,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/invalidation-jobs",
+    tags=["novel"],
+    summary="List the knowledge invalidation jobs of a project",
+)
+async def list_novel_invalidation_jobs_view(
+    request: Request,
+    project_id: str,
+    status: Optional[str] = Query(None, description="PENDING / RUNNING / DONE / FAILED"),
+    chapter_id: Optional[str] = Query(None, description="Only jobs of this chapter"),
+    page: int = Query(1),
+    page_size: int = Query(20),
+    user: User = Depends(required_user),
+    service: NovelKnowledgeInvalidationService = Depends(get_invalidation_service),
+) -> InvalidationJobListResult:
+    result = await service.list_jobs_page(
+        project_id,
+        str(user.id),
+        status=status,
+        chapter_id=chapter_id,
+        page=page,
+        page_size=page_size,
+    )
+    total_pages = (result.total + result.page_size - 1) // result.page_size if result.total else 0
+    return InvalidationJobListResult(
+        items=[_invalidation_job_item(job) for job in result.jobs],
+        total=result.total,
+        page=result.page,
+        page_size=result.page_size,
+        total_pages=total_pages,
+        has_next=result.page < total_pages,
+        has_prev=result.page > 1,
+    )
+
+
+@router.get(
+    "/novel/projects/{project_id}/knowledge/invalidation-jobs/{job_id}",
+    tags=["novel"],
+    summary="Read one knowledge invalidation job",
+)
+async def get_novel_invalidation_job_view(
+    request: Request,
+    project_id: str,
+    job_id: str,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeInvalidationService = Depends(get_invalidation_service),
+) -> InvalidationJobItem:
+    job = await service.get_job(job_id, str(user.id))
+    if str(job.project_id) != project_id:
+        # Cross-project reads look missing (same 404 semantics as every other
+        # project-scoped novel endpoint).
+        raise NovelInvalidationJobNotFoundException(job_id)
+    return _invalidation_job_item(job)
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/invalidation-jobs/{job_id}/retry",
+    tags=["novel"],
+    summary="Requeue a FAILED knowledge invalidation job",
+)
+async def retry_novel_invalidation_job_view(
+    request: Request,
+    project_id: str,
+    job_id: str,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeInvalidationService = Depends(get_invalidation_service),
+) -> InvalidationJobItem:
+    job = await service.get_job(job_id, str(user.id))
+    if str(job.project_id) != project_id:
+        raise NovelInvalidationJobNotFoundException(job_id)
+    retried = await service.retry_failed_job(job_id, str(user.id))
+    return _invalidation_job_item(retried)
+
+
+@router.post(
+    "/novel/projects/{project_id}/knowledge/invalidation-jobs/{job_id}/extract",
+    tags=["novel"],
+    summary="Queue the incremental extraction that follows a finished invalidation",
+)
+async def extract_after_novel_invalidation_view(
+    request: Request,
+    project_id: str,
+    job_id: str,
+    payload: Optional[InvalidationExtractionRequest] = None,
+    user: User = Depends(required_user),
+    service: NovelKnowledgeInvalidationService = Depends(get_invalidation_service),
+) -> ChapterKnowledgeExtractionResult:
+    result = await service.trigger_incremental_extraction(
+        project_id,
+        job_id,
+        str(user.id),
+        prompt_version=payload.prompt_version if payload else None,
+    )
+    return ChapterKnowledgeExtractionResult(run=_extraction_run_item(result.run), created=result.created)

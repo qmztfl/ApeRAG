@@ -67,12 +67,14 @@ NOVEL_TABLES = [
 
 @pytest.fixture(autouse=True)
 def _no_collection_task_dispatch(monkeypatch):
-    """Never publish collection tasks from the novel unit tests.
+    """Never publish collection / invalidation tasks from the novel unit tests.
 
     Creating a project also queues the physical initialization of its dedicated
     collection; that is a post-commit fire-and-forget side effect, so the unit
     tests replace the dispatch instead of hitting a broker that does not exist
-    here (and waiting for its connection retries).
+    here (and waiting for its connection retries). Saving a chapter body queues a
+    knowledge-invalidation job for the same reason (M2.7.5a); the job row itself
+    is still written in the test database, only the Celery publish is replaced.
     """
     monkeypatch.setattr(
         "aperag.service.novel_project_service._dispatch_collection_initialization",
@@ -81,6 +83,18 @@ def _no_collection_task_dispatch(monkeypatch):
     monkeypatch.setattr(
         "aperag.service.novel_project_service._dispatch_collection_cleanup",
         lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "aperag.service.chapter_revision_service.dispatch_invalidation_job",
+        lambda job_id: None,
+    )
+    monkeypatch.setattr(
+        "aperag.service.novel_knowledge_invalidation_service.dispatch_invalidation_job",
+        lambda job_id: None,
+    )
+    monkeypatch.setattr(
+        "aperag.service.novel_knowledge_extraction_run_service._dispatch_extraction_run",
+        lambda run_id: None,
     )
 
 
