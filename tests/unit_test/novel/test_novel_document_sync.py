@@ -175,7 +175,12 @@ async def _make_project(session, project_service, *, with_collection=True, user_
     await _seed_quota(session, user_id)
     collection = await _add_collection(session, user_id) if with_collection else None
     project = await project_service.create_project(
-        user_id=user_id, title="Novel", collection_id=collection.id if collection else None
+        user_id=user_id,
+        title="Novel",
+        collection_id=collection.id if collection else None,
+        # ``with_collection=False`` models a legacy project without a knowledge
+        # base (the service creates a dedicated collection by default).
+        with_dedicated_collection=with_collection,
     )
     return project, collection
 

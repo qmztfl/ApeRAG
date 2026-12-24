@@ -108,6 +108,7 @@ function saveResult(
     created_by: 'user-1',
     gmt_created: '2026-12-23T11:00:00Z',
     document_sync_status: null,
+    document_sync_error: null,
     ...overrides,
   };
 }

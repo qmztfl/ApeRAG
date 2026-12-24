@@ -19,14 +19,22 @@ references (user_id, collection_id, document_id) are application-level, not real
 foreign keys, but the services do read a few core ApeRAG tables to enforce
 ownership (``collection``) and quotas (``document``/``user_quota``), so those are
 created too.
+
+Every project now owns a dedicated Document Collection created in the same
+transaction as the project, so ``max_collection_count`` has to exist for the
+users the tests create projects for. Only that quota is seeded: the document
+quotas stay absent on purpose, so the body/mirror-Document tests keep exercising
+their explicit quota setup (and the sync-failure path) instead of inheriting a
+permissive default.
 """
 
+import pytest
 import pytest_asyncio
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from aperag.db.models import Base
+from aperag.db.models import Base, UserQuota
 from aperag.novel import knowledge_models as novel_knowledge_models  # noqa: F401  register knowledge tables
 from aperag.novel import models as novel_models  # noqa: F401  register novel tables
 
@@ -54,6 +62,25 @@ NOVEL_TABLES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _no_collection_task_dispatch(monkeypatch):
+    """Never publish collection tasks from the novel unit tests.
+
+    Creating a project also queues the physical initialization of its dedicated
+    collection; that is a post-commit fire-and-forget side effect, so the unit
+    tests replace the dispatch instead of hitting a broker that does not exist
+    here (and waiting for its connection retries).
+    """
+    monkeypatch.setattr(
+        "aperag.service.novel_project_service._dispatch_collection_initialization",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "aperag.service.novel_project_service._dispatch_collection_cleanup",
+        lambda *args, **kwargs: None,
+    )
+
+
 @pytest_asyncio.fixture
 async def novel_engine():
     engine = create_async_engine(
@@ -79,6 +106,9 @@ async def novel_engine():
 async def novel_session(novel_engine):
     async with AsyncSession(novel_engine, expire_on_commit=False) as session:
         try:
+            for user_id in ("user1", "user2"):
+                session.add(UserQuota(user=user_id, key="max_collection_count", quota_limit=100, current_usage=0))
+            await session.flush()
             yield session
         finally:
             await session.rollback()

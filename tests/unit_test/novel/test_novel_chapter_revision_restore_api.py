@@ -48,6 +48,7 @@ EXPECTED_KEYS = {
     "created_by",
     "gmt_created",
     "document_sync_status",
+    "document_sync_error",
 }
 
 

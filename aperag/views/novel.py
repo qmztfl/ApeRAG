@@ -38,7 +38,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aperag.db.models import User
-from aperag.exceptions import NovelRevisionNotFoundException
+from aperag.exceptions import NovelRevisionNotFoundException, NovelVolumeNotFoundException
+from aperag.service.chapter_document_sync_service import (
+    ChapterDocumentSyncService,
+    chapter_document_sync_service,
+)
 from aperag.service.chapter_revision_service import (
     ChapterRevisionService,
     chapter_revision_service,
@@ -62,6 +66,10 @@ from aperag.service.novel_knowledge_review_service import (
 from aperag.service.novel_project_service import (
     NovelProjectService,
     novel_project_service,
+)
+from aperag.service.novel_volume_service import (
+    NovelVolumeService,
+    novel_volume_service,
 )
 from aperag.views.auth import required_user
 
@@ -102,6 +110,9 @@ class NovelProjectCreate(BaseModel):
     description: Optional[str] = None
     genre: Optional[str] = Field(default=None, max_length=64)
     settings: Optional[dict[str, Any]] = None
+    #: Bind an existing empty Document collection instead of creating the
+    #: project's dedicated collection automatically.
+    collection_id: Optional[str] = None
 
 
 class NovelProjectUpdate(BaseModel):
@@ -111,12 +122,83 @@ class NovelProjectUpdate(BaseModel):
     description: Optional[str] = None
     genre: Optional[str] = Field(default=None, max_length=64)
     settings: Optional[dict[str, Any]] = None
+    #: Bind an existing empty Document collection. A project keeps its knowledge
+    #: base once bound, so an explicit ``null`` is rejected instead of unbinding.
+    collection_id: Optional[str] = None
 
     @model_validator(mode="after")
     def _reject_explicit_null_title(self):
         if "title" in self.model_fields_set and self.title is None:
             raise ValueError("title must be a string")
+        if "collection_id" in self.model_fields_set and self.collection_id is None:
+            raise ValueError("collection_id must not be null")
         return self
+
+
+class NovelProjectCollectionResult(BaseModel):
+    """Outcome of initializing (or re-reading) a project's dedicated collection."""
+
+    project: "NovelProjectDetail"
+    collection_id: Optional[str] = None
+    created: bool = False
+
+
+class NovelVolumeItem(BaseModel):
+    id: str
+    project_id: str
+    title: str
+    volume_number: int
+    description: Optional[str] = None
+    status: str
+    sort_order: int
+    gmt_created: datetime
+    gmt_updated: datetime
+
+
+class NovelVolumeListResult(BaseModel):
+    items: list[NovelVolumeItem]
+    total: int
+
+
+class NovelVolumeCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=256)
+    volume_number: Optional[int] = Field(default=None, ge=1)
+    description: Optional[str] = None
+    sort_order: Optional[int] = Field(default=None, ge=0)
+
+
+class NovelVolumeUpdate(BaseModel):
+    """Partial volume update; omitted fields are left untouched."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    description: Optional[str] = None
+    status: Optional[str] = None
+    volume_number: Optional[int] = Field(default=None, ge=1)
+    sort_order: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _reject_null_for_required_fields(self):
+        for field in ("title", "status", "volume_number", "sort_order"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} must not be null")
+        return self
+
+
+class NovelVolumeReorderRequest(BaseModel):
+    """Full permutation of the project's volumes, in the wanted order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ordered_ids: list[str] = Field(min_length=1)
+
+
+class NovelReorderResult(BaseModel):
+    total: int
+    updated: int
 
 
 class NovelChapterItem(BaseModel):
@@ -156,6 +238,62 @@ class NovelChapterCreate(BaseModel):
     sort_order: Optional[int] = Field(default=None, ge=0)
 
 
+class NovelChapterUpdate(BaseModel):
+    """Partial chapter metadata update.
+
+    Omitted fields are left untouched, while an explicit ``null`` clears a
+    nullable field. ``volume_id: null`` is a real business operation ("move this
+    chapter out of its volume"), not a skipped update; NOT NULL fields reject an
+    explicit ``null`` instead of ignoring it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: Optional[str] = Field(default=None, min_length=1, max_length=512)
+    summary: Optional[str] = None
+    status: Optional[str] = None
+    chapter_number: Optional[int] = Field(default=None, ge=1)
+    volume_id: Optional[str] = None
+    sort_order: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _reject_null_for_required_fields(self):
+        for field in ("title", "status", "chapter_number", "sort_order"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} must not be null")
+        return self
+
+
+class NovelChapterReorderRequest(BaseModel):
+    """Full permutation of the chapters in scope, in the wanted order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ordered_ids: list[str] = Field(min_length=1)
+    volume_id: Optional[str] = Field(
+        default=None,
+        description="Restrict the reorder scope to the chapters of this volume",
+    )
+
+
+class NovelDocumentSyncRetryResult(BaseModel):
+    """Per-project retry summary for the chapter Document mirror."""
+
+    project_id: str
+    candidates: int
+    synced: int
+    failed: int
+
+
+class NovelChapterDocumentSyncResult(BaseModel):
+    """Document synchronization state of a single chapter, for retry feedback."""
+
+    chapter_id: str
+    document_id: Optional[str] = None
+    document_sync_status: str
+    document_sync_error: Optional[str] = None
+
+
 class NovelChapterContent(BaseModel):
     """Current body of a chapter; the storage path is never exposed."""
 
@@ -187,7 +325,10 @@ class NovelChapterRevisionResult(BaseModel):
     content_hash: str
     created_by: Optional[str] = None
     gmt_created: datetime
+    # The body is already durable at this point; these two fields only describe
+    # the (best-effort) mirror-Document synchronization.
     document_sync_status: Optional[str] = None
+    document_sync_error: Optional[str] = None
 
 
 class NovelRevisionItem(BaseModel):
@@ -254,6 +395,16 @@ def get_chapter_revision_service() -> ChapterRevisionService:
     return chapter_revision_service
 
 
+def get_novel_volume_service() -> NovelVolumeService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return novel_volume_service
+
+
+def get_chapter_document_sync_service() -> ChapterDocumentSyncService:
+    """FastAPI dependency so tests can bind the service to their session."""
+    return chapter_document_sync_service
+
+
 def _project_status_value(project) -> str:
     status = project.status
     return status.value if isinstance(status, Enum) else str(status)
@@ -295,6 +446,20 @@ def _chapter_item(chapter) -> NovelChapterItem:
     )
 
 
+def _volume_item(volume) -> NovelVolumeItem:
+    return NovelVolumeItem(
+        id=volume.id,
+        project_id=volume.project_id,
+        title=volume.title,
+        volume_number=volume.volume_number,
+        description=volume.description,
+        status=_enum_value(volume.status),
+        sort_order=volume.sort_order,
+        gmt_created=volume.gmt_created,
+        gmt_updated=volume.gmt_updated,
+    )
+
+
 def _revision_item(revision) -> NovelRevisionItem:
     # ``content_path`` and other storage internals are intentionally omitted.
     return NovelRevisionItem(
@@ -328,6 +493,7 @@ async def create_novel_project_view(
         description=payload.description,
         genre=payload.genre,
         settings=payload.settings,
+        collection_id=payload.collection_id,
     )
     item = _project_item(project)
     return NovelProjectDetail(
@@ -421,6 +587,133 @@ async def delete_novel_project_view(
     await service.delete_project(project_id, str(user.id))
 
 
+@router.post(
+    "/novel/projects/{project_id}/collection",
+    tags=["novel"],
+    summary="Initialize the dedicated Document collection of a project",
+)
+async def initialize_novel_project_collection_view(
+    request: Request,
+    project_id: str,
+    user: User = Depends(required_user),
+    service: NovelProjectService = Depends(get_novel_project_service),
+) -> NovelProjectCollectionResult:
+    """Give a legacy project (``collection_id IS NULL``) its knowledge base.
+
+    Idempotent: an already bound project is returned unchanged with
+    ``created=false`` and its existing collection id, so the call is safe to
+    repeat (e.g. after a retryable failure).
+    """
+    project, created = await service.initialize_project_collection(project_id, str(user.id))
+    item = _project_item(project)
+    return NovelProjectCollectionResult(
+        project=NovelProjectDetail(**item.model_dump(), settings=_project_settings(project)),
+        collection_id=project.collection_id,
+        created=created,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Volumes (M2.6.3)
+# --------------------------------------------------------------------------- #
+@router.get(
+    "/novel/projects/{project_id}/volumes",
+    tags=["novel"],
+    summary="List the volumes of a novel project",
+)
+async def list_novel_volumes_view(
+    request: Request,
+    project_id: str,
+    user: User = Depends(required_user),
+    service: NovelVolumeService = Depends(get_novel_volume_service),
+) -> NovelVolumeListResult:
+    volumes = await service.list_volumes(project_id, str(user.id))
+    return NovelVolumeListResult(items=[_volume_item(volume) for volume in volumes], total=len(volumes))
+
+
+@router.post(
+    "/novel/projects/{project_id}/volumes",
+    status_code=201,
+    tags=["novel"],
+    summary="Create a volume in a novel project",
+)
+async def create_novel_volume_view(
+    request: Request,
+    project_id: str,
+    payload: NovelVolumeCreate,
+    user: User = Depends(required_user),
+    service: NovelVolumeService = Depends(get_novel_volume_service),
+) -> NovelVolumeItem:
+    volume = await service.create_volume(
+        project_id,
+        str(user.id),
+        title=payload.title,
+        volume_number=payload.volume_number,
+        description=payload.description,
+        sort_order=payload.sort_order,
+    )
+    return _volume_item(volume)
+
+
+@router.patch(
+    "/novel/projects/{project_id}/volumes/{volume_id}",
+    tags=["novel"],
+    summary="Update a volume",
+)
+async def update_novel_volume_view(
+    request: Request,
+    project_id: str,
+    volume_id: str,
+    payload: NovelVolumeUpdate,
+    user: User = Depends(required_user),
+    service: NovelVolumeService = Depends(get_novel_volume_service),
+) -> NovelVolumeItem:
+    # Ownership is resolved through the volume's project; a volume of another
+    # project is reported exactly like a missing one (no cross-project access).
+    existing = await service.get_volume(volume_id, str(user.id))
+    if existing.project_id != project_id:
+        raise NovelVolumeNotFoundException(volume_id)
+
+    values = payload.model_dump(exclude_unset=True)
+    volume = await service.update_volume(volume_id, str(user.id), **values)
+    return _volume_item(volume)
+
+
+@router.delete(
+    "/novel/projects/{project_id}/volumes/{volume_id}",
+    status_code=204,
+    tags=["novel"],
+    summary="Delete a volume (its chapters are moved out of it)",
+)
+async def delete_novel_volume_view(
+    request: Request,
+    project_id: str,
+    volume_id: str,
+    user: User = Depends(required_user),
+    service: NovelVolumeService = Depends(get_novel_volume_service),
+) -> None:
+    existing = await service.get_volume(volume_id, str(user.id))
+    if existing.project_id != project_id:
+        raise NovelVolumeNotFoundException(volume_id)
+    await service.delete_volume(volume_id, str(user.id))
+
+
+@router.post(
+    "/novel/projects/{project_id}/volumes/reorder",
+    tags=["novel"],
+    summary="Reorder all volumes of a novel project",
+)
+async def reorder_novel_volumes_view(
+    request: Request,
+    project_id: str,
+    payload: NovelVolumeReorderRequest,
+    user: User = Depends(required_user),
+    service: NovelVolumeService = Depends(get_novel_volume_service),
+) -> NovelReorderResult:
+    updated = await service.reorder_volumes(project_id, str(user.id), payload.ordered_ids)
+    return NovelReorderResult(total=len(payload.ordered_ids), updated=updated)
+
+
 @router.get(
     "/novel/projects/{project_id}/chapters",
     tags=["novel"],
@@ -496,6 +789,69 @@ async def get_novel_chapter_view(
     return _chapter_item(chapter)
 
 
+@router.patch(
+    "/novel/projects/{project_id}/chapters/{chapter_id}",
+    tags=["novel"],
+    summary="Update chapter metadata",
+)
+async def update_novel_chapter_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    payload: NovelChapterUpdate,
+    user: User = Depends(required_user),
+    service: NovelChapterService = Depends(get_novel_chapter_service),
+) -> NovelChapterItem:
+    # The URL project scope is enforced first, so a chapter of another project
+    # is reported exactly like a missing one.
+    await service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    # ``exclude_unset`` keeps "not provided" and "explicitly null" apart: only
+    # the fields the client really sent are written, so ``volume_id: null``
+    # detaches the chapter instead of being ignored.
+    values = payload.model_dump(exclude_unset=True)
+    chapter = await service.update_chapter(chapter_id, str(user.id), **values)
+    return _chapter_item(chapter)
+
+
+@router.delete(
+    "/novel/projects/{project_id}/chapters/{chapter_id}",
+    status_code=204,
+    tags=["novel"],
+    summary="Delete a chapter",
+)
+async def delete_novel_chapter_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    user: User = Depends(required_user),
+    service: NovelChapterService = Depends(get_novel_chapter_service),
+) -> None:
+    await service.get_project_chapter(project_id, chapter_id, str(user.id))
+    await service.delete_chapter(chapter_id, str(user.id))
+
+
+@router.post(
+    "/novel/projects/{project_id}/chapters/reorder",
+    tags=["novel"],
+    summary="Reorder the chapters in scope",
+)
+async def reorder_novel_chapters_view(
+    request: Request,
+    project_id: str,
+    payload: NovelChapterReorderRequest,
+    user: User = Depends(required_user),
+    service: NovelChapterService = Depends(get_novel_chapter_service),
+) -> NovelReorderResult:
+    updated = await service.reorder_chapters(
+        project_id,
+        str(user.id),
+        payload.ordered_ids,
+        volume_id=payload.volume_id,
+    )
+    return NovelReorderResult(total=len(payload.ordered_ids), updated=updated)
+
+
 @router.get(
     "/novel/projects/{project_id}/chapters/{chapter_id}/content",
     tags=["novel"],
@@ -567,6 +923,7 @@ async def save_novel_chapter_content_view(
         created_by=revision.created_by,
         gmt_created=revision.gmt_created,
         document_sync_status=_enum_value(chapter.document_sync_status),
+        document_sync_error=chapter.document_sync_error,
     )
 
 
@@ -711,6 +1068,57 @@ async def restore_novel_chapter_revision_view(
         created_by=revision.created_by,
         gmt_created=revision.gmt_created,
         document_sync_status=_enum_value(chapter.document_sync_status),
+        document_sync_error=chapter.document_sync_error,
+    )
+
+
+@router.post(
+    "/novel/projects/{project_id}/document-sync/retry",
+    tags=["novel"],
+    summary="Retry Document synchronization for the chapters of a project",
+)
+async def retry_novel_project_document_sync_view(
+    request: Request,
+    project_id: str,
+    user: User = Depends(required_user),
+    sync_service: ChapterDocumentSyncService = Depends(get_chapter_document_sync_service),
+) -> NovelDocumentSyncRetryResult:
+    """Re-sync every chapter whose mirror Document lags its current revision.
+
+    Reuses :meth:`ChapterDocumentSyncService.retry_pending_sync` (bounded batch,
+    no new task framework); a chapter that fails again keeps its body and stays
+    ``FAILED`` with its error, so the operation can be retried later.
+    """
+    result = await sync_service.retry_pending_sync(project_id, str(user.id))
+    return NovelDocumentSyncRetryResult(**result)
+
+
+@router.post(
+    "/novel/projects/{project_id}/chapters/{chapter_id}/document-sync/retry",
+    tags=["novel"],
+    summary="Retry Document synchronization for one chapter",
+)
+async def retry_novel_chapter_document_sync_view(
+    request: Request,
+    project_id: str,
+    chapter_id: str,
+    user: User = Depends(required_user),
+    chapter_service: NovelChapterService = Depends(get_novel_chapter_service),
+    sync_service: ChapterDocumentSyncService = Depends(get_chapter_document_sync_service),
+) -> NovelChapterDocumentSyncResult:
+    # Project scope first (same 404 semantics as the rest of the chapter APIs).
+    await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+
+    # The body is already stored; this only re-runs the mirror-Document write,
+    # so a failure is reported (and stays retryable) instead of losing content.
+    await sync_service.sync_chapter_document(chapter_id, str(user.id), raise_on_failure=True)
+
+    chapter = await chapter_service.get_project_chapter(project_id, chapter_id, str(user.id))
+    return NovelChapterDocumentSyncResult(
+        chapter_id=chapter.id,
+        document_id=chapter.document_id,
+        document_sync_status=_enum_value(chapter.document_sync_status),
+        document_sync_error=chapter.document_sync_error,
     )
 
 

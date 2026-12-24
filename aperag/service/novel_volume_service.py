@@ -28,9 +28,17 @@ from aperag.exceptions import (
     NovelVolumeNumberConflictException,
     ValidationException,
 )
-from aperag.novel.models import NovelVolume
+from aperag.novel.models import NovelVolume, NovelVolumeStatus
 
 logger = logging.getLogger(__name__)
+
+#: Sentinel for "the caller did not provide this field".
+#:
+#: It is what makes ``update_volume(..., description=None)`` distinguishable
+#: from ``update_volume(...)`` (description untouched): only fields whose value
+#: is not ``UNSET`` end up in the UPDATE, so an explicit ``None`` really clears
+#: a nullable column while an omitted argument keeps the stored value.
+UNSET = object()
 
 
 class NovelVolumeService:
@@ -98,27 +106,43 @@ class NovelVolumeService:
         self,
         volume_id: str,
         user_id: str,
-        title: Optional[str] = None,
-        description: Optional[str] = None,
-        status=None,
-        volume_number: Optional[int] = None,
-        sort_order: Optional[int] = None,
+        title=UNSET,
+        description=UNSET,
+        status=UNSET,
+        volume_number=UNSET,
+        sort_order=UNSET,
     ) -> NovelVolume:
-        volume = await self._resolve_volume(volume_id, user_id)
-        if title is not None and not title.strip():
-            raise ValidationException("title must not be empty")
+        """Partially update a volume.
 
-        if volume_number is not None and volume_number != volume.volume_number:
+        Fields left as :data:`UNSET` are not written at all, so the stored value
+        is preserved. An explicit ``None`` clears a nullable field
+        (``description``); ``title``, ``status``, ``volume_number`` and
+        ``sort_order`` are NOT NULL, so an explicit ``None`` is rejected instead
+        of silently ignored.
+        """
+        volume = await self._resolve_volume(volume_id, user_id)
+
+        values = {}
+        if title is not UNSET:
+            if title is None or not title.strip():
+                raise ValidationException("title must not be empty")
+            values["title"] = title.strip()
+        if description is not UNSET:
+            values["description"] = description
+        if status is not UNSET:
+            values["status"] = self._coerce_status(status)
+        if volume_number is not UNSET:
+            values["volume_number"] = self._require_int(volume_number, "volume_number")
+        if sort_order is not UNSET:
+            values["sort_order"] = self._require_int(sort_order, "sort_order")
+
+        if volume_number is not UNSET and volume_number != volume.volume_number:
             if await self.db_ops.novel_volume_number_exists(volume.project_id, volume_number, exclude_id=volume_id):
                 raise NovelVolumeNumberConflictException(volume.project_id, volume_number)
 
-        values = {
-            "title": title.strip() if title else None,
-            "description": description,
-            "status": status,
-            "volume_number": volume_number,
-            "sort_order": sort_order,
-        }
+        if not values:
+            return volume
+
         try:
             updated = await self.db_ops.update_novel_volume(volume_id, volume.project_id, values)
         except IntegrityError as exc:
@@ -127,6 +151,29 @@ class NovelVolumeService:
         if updated is None:
             raise NovelVolumeNotFoundException(volume_id)
         return updated
+
+    @staticmethod
+    def _coerce_status(status) -> NovelVolumeStatus:
+        if isinstance(status, NovelVolumeStatus):
+            return status
+        if isinstance(status, str):
+            try:
+                return NovelVolumeStatus(status)
+            except ValueError as exc:
+                raise ValidationException(
+                    "status must be one of DRAFT, ACTIVE, ARCHIVED",
+                    {"status": status},
+                ) from exc
+        raise ValidationException(
+            "status must be one of DRAFT, ACTIVE, ARCHIVED",
+            {"status": status},
+        )
+
+    @staticmethod
+    def _require_int(value, field: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValidationException(f"{field} must be an integer", {field: value})
+        return value
 
     async def delete_volume(self, volume_id: str, user_id: str) -> None:
         """Hard delete a volume; its chapters are detached (``volume_id`` -> NULL)."""

@@ -157,6 +157,7 @@ async def test_first_save_creates_the_initial_revision(
         "created_by",
         "gmt_created",
         "document_sync_status",
+        "document_sync_error",
     }
     assert body["chapter_id"] == chapter.id
     assert body["revision_number"] == 1

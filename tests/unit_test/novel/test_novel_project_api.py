@@ -138,7 +138,8 @@ async def test_create_project_returns_created_project(client, app, project_servi
     assert body["description"] == "A story"
     assert body["genre"] == "fantasy"
     assert body["status"] == "DRAFT"
-    assert body["collection_id"] is None
+    # A project is created together with its dedicated Document collection.
+    assert body["collection_id"].startswith("col")
     assert body["settings"] == {"tone": "dark", "nested": {"level": 2}}
     assert body["gmt_created"]
     assert body["gmt_updated"]
@@ -385,7 +386,6 @@ async def test_update_project_rejects_controlled_fields(client, app, project_ser
 
     for payload in (
         {"status": "ACTIVE"},
-        {"collection_id": "collection-1"},
         {"user_id": OTHER_USER},
         {"id": "np-other"},
         {"gmt_created": "2026-12-21T00:00:00Z"},
@@ -396,7 +396,33 @@ async def test_update_project_rejects_controlled_fields(client, app, project_ser
     stored = await project_service.get_project(project.id, USER)
     assert stored.title == "Alpha"
     assert stored.status in ("DRAFT", NovelProjectStatus.DRAFT)
-    assert stored.collection_id is None
+    # The dedicated collection created with the project is never detached.
+    assert stored.collection_id is not None
+
+
+async def test_update_project_rejects_null_collection_id(client, app, project_service):
+    """A project keeps its knowledge base: an explicit null is a client error."""
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    response = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"collection_id": None})
+
+    assert response.status_code == 422
+    stored = await project_service.get_project(project.id, USER)
+    assert stored.collection_id is not None
+
+
+async def test_update_project_rejects_unusable_collection(client, app, project_service, novel_session):
+    project = await _make_project(project_service, title="Alpha")
+    _login(app)
+
+    # Unknown / foreign collection ids are indistinguishable from a missing one.
+    response = await client.patch(f"{PROJECTS_PATH}/{project.id}", json={"collection_id": "col-missing"})
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "NOVEL_INVALID_OPERATION"
+
+    stored = await project_service.get_project(project.id, USER)
+    assert stored.collection_id != "col-missing"
 
 
 async def test_update_project_requires_authentication(client, project_service):
@@ -711,7 +737,7 @@ async def test_get_project_returns_owner_project(client, app, project_service):
     assert body["description"] == "A story"
     assert body["genre"] == "fantasy"
     assert body["status"] == "DRAFT"
-    assert body["collection_id"] is None
+    assert body["collection_id"] is not None
     assert body["settings"] == {"tone": "dark"}
     assert body["gmt_created"]
     assert body["gmt_updated"]

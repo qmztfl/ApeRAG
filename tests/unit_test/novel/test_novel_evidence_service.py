@@ -87,7 +87,12 @@ async def _make_project(project_service, session, user_id="user1", with_collecti
         session.add(collection)
         await session.flush()
     project = await project_service.create_project(
-        user_id=user_id, title="Novel", collection_id=collection.id if collection else None
+        user_id=user_id,
+        title="Novel",
+        collection_id=collection.id if collection else None,
+        # The service creates a dedicated collection by default; this fixture
+        # needs an explicitly empty ``collection_id`` for the legacy cases.
+        with_dedicated_collection=with_collection,
     )
     return project, collection
 

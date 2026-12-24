@@ -37,6 +37,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHAPTER_PAGE_SIZE = 20
 MAX_CHAPTER_PAGE_SIZE = 100
 
+#: Sentinel for "the caller did not provide this field".
+#:
+#: Distinguishing "not provided" from "explicitly ``None``" is required for
+#: ``volume_id``: ``volume_id=UNSET`` leaves the volume unchanged, while
+#: ``volume_id=None`` moves the chapter out of its volume. The same mechanism
+#: lets ``summary=None`` clear the summary without touching other fields.
+UNSET = object()
+
 
 @dataclass(frozen=True)
 class NovelChapterPage:
@@ -223,41 +231,72 @@ class NovelChapterService:
         self,
         chapter_id: str,
         user_id: str,
-        title: Optional[str] = None,
-        summary: Optional[str] = None,
-        status=None,
-        chapter_number: Optional[int] = None,
-        volume_id: Optional[str] = None,
-        sort_order: Optional[int] = None,
+        title=UNSET,
+        summary=UNSET,
+        status=UNSET,
+        chapter_number=UNSET,
+        volume_id=UNSET,
+        sort_order=UNSET,
     ) -> NovelChapter:
+        """Partially update chapter metadata.
+
+        Omitted fields are left untouched while an explicit ``None`` clears a
+        nullable field, so ``volume_id=None`` is an explicit "move this chapter
+        out of its volume" operation rather than a no-op. Fields that are NOT
+        NULL in the model (title / status / chapter_number / sort_order) reject
+        an explicit ``None`` instead of silently ignoring it.
+        """
         chapter = await self._resolve_chapter(chapter_id, user_id)
-        if title is not None and not title.strip():
-            raise ValidationException("title must not be empty")
-        await self._validate_volume(chapter.project_id, volume_id)
 
-        if chapter_number is not None and chapter_number != chapter.chapter_number:
-            if await self.db_ops.novel_chapter_number_exists(chapter.project_id, chapter_number, exclude_id=chapter_id):
-                raise NovelChapterNumberConflictException(chapter.project_id, chapter_number)
+        values = {}
+        if title is not UNSET:
+            if title is None or not title.strip():
+                raise ValidationException("title must not be empty")
+            values["title"] = title.strip()
+        if summary is not UNSET:
+            values["summary"] = summary
+        if status is not UNSET:
+            values["status"] = self._coerce_chapter_status(status)
+        if chapter_number is not UNSET:
+            if isinstance(chapter_number, bool) or not isinstance(chapter_number, int):
+                raise ValidationException("chapter_number must be an integer", {"chapter_number": chapter_number})
+            if chapter_number != chapter.chapter_number:
+                if await self.db_ops.novel_chapter_number_exists(
+                    chapter.project_id, chapter_number, exclude_id=chapter_id
+                ):
+                    raise NovelChapterNumberConflictException(chapter.project_id, chapter_number)
+            values["chapter_number"] = chapter_number
+        if volume_id is not UNSET:
+            # ``None`` is allowed and detaches the chapter; a real id must belong
+            # to the same project, otherwise the move would cross projects.
+            await self._validate_volume(chapter.project_id, volume_id)
+            values["volume_id"] = volume_id
+        if sort_order is not UNSET:
+            if isinstance(sort_order, bool) or not isinstance(sort_order, int) or sort_order < 0:
+                raise ValidationException("sort_order must be a non-negative integer", {"sort_order": sort_order})
+            values["sort_order"] = sort_order
 
-        values = {
-            "title": title.strip() if title else None,
-            "summary": summary,
-            "status": status,
-            "chapter_number": chapter_number,
-            "volume_id": volume_id,
-            "sort_order": sort_order,
-        }
+        if not values:
+            return chapter
+
         try:
             updated = await self.db_ops.update_novel_chapter(chapter_id, chapter.project_id, values)
         except IntegrityError as exc:
-            raise NovelChapterNumberConflictException(chapter.project_id, chapter_number) from exc
+            conflict_number = chapter_number if chapter_number is not UNSET else None
+            raise NovelChapterNumberConflictException(chapter.project_id, conflict_number) from exc
 
         if updated is None:
             raise NovelChapterNotFoundException(chapter_id)
         return updated
 
     async def delete_chapter(self, chapter_id: str, user_id: str) -> None:
-        """Soft delete a chapter. Its revision history is preserved."""
+        """Soft delete a chapter. Its revision history is preserved.
+
+        The repository also retires the chapter's mirror Document (its indexes
+        are marked for deletion, the body objects are kept), so a deleted chapter
+        stops being retrievable; the existing index reconciler performs the
+        physical index cleanup, no broker call is made from this request.
+        """
         chapter = await self._resolve_chapter(chapter_id, user_id)
         deleted = await self.db_ops.soft_delete_novel_chapter(chapter_id, chapter.project_id)
         if not deleted:

@@ -48,7 +48,7 @@ from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aperag.db.models import Document, DocumentStatus
+from aperag.db.models import Collection, CollectionStatus, Document, DocumentStatus
 from aperag.db.repositories.base import AsyncRepositoryProtocol
 from aperag.novel import knowledge_models as knowledge
 from aperag.novel.knowledge_resolution import (
@@ -367,6 +367,154 @@ class AsyncNovelProjectRepositoryMixin(AsyncRepositoryProtocol):
 
         return await self.execute_with_transaction(_operation)
 
+    # ------------------------------------------------------------------ #
+    # Dedicated collection lifecycle
+    # ------------------------------------------------------------------ #
+    async def count_active_documents_in_collection(self, collection_id: str) -> int:
+        """Count the documents still stored in a collection (soft-deleted excluded)."""
+
+        async def _query(session: AsyncSession):
+            stmt = select(func.count(Document.id)).where(
+                Document.collection_id == collection_id,
+                Document.status != DocumentStatus.DELETED,
+                Document.gmt_deleted.is_(None),
+            )
+            return await session.scalar(stmt) or 0
+
+        return await self._execute_query(_query)
+
+    async def create_novel_project_with_collection(
+        self,
+        project: NovelProject,
+        collection: Collection,
+        on_create: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+    ) -> NovelProject:
+        """Insert a project and its dedicated collection in one transaction.
+
+        Either both rows are committed or neither is, so a project can never be
+        observable without the knowledge base it needs for Document sync.
+        ``on_create`` (when provided) runs inside the same transaction, right
+        before the rows are added, so the caller can consume quotas atomically.
+        """
+
+        async def _operation(session: AsyncSession):
+            if on_create is not None:
+                await on_create(session)
+
+            session.add(collection)
+            await session.flush()
+
+            project.collection_id = collection.id
+            session.add(project)
+            await session.flush()
+            await session.refresh(project)
+            return project
+
+        return await self.execute_with_transaction(_operation)
+
+    async def bind_novel_project_collection(
+        self,
+        project_id: str,
+        user_id: str,
+        collection: Collection,
+        on_create: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+    ) -> Tuple[Optional[NovelProject], bool]:
+        """Create a dedicated collection and bind it to a project that has none.
+
+        Returns ``(project, created)``. ``(None, False)`` means the project does
+        not exist / is not owned; ``(project, False)`` means it is already bound
+        (the call is then a safe no-op, so repeated initialization is idempotent).
+        The row is locked while its binding is read, so two concurrent
+        initializations cannot create two collections.
+        """
+
+        async def _operation(session: AsyncSession):
+            stmt = (
+                select(NovelProject)
+                .where(
+                    NovelProject.id == project_id,
+                    NovelProject.user_id == user_id,
+                    NovelProject.gmt_deleted.is_(None),
+                )
+                .with_for_update()
+            )
+            project = (await session.execute(stmt)).scalars().first()
+            if project is None:
+                return None, False
+            if project.collection_id is not None:
+                return project, False
+
+            if on_create is not None:
+                await on_create(session)
+
+            session.add(collection)
+            await session.flush()
+
+            project.collection_id = collection.id
+            project.gmt_updated = utc_now()
+            session.add(project)
+            await session.flush()
+            await session.refresh(project)
+            return project, True
+
+        return await self.execute_with_transaction(_operation)
+
+    async def soft_delete_novel_project_with_collection(
+        self,
+        project_id: str,
+        user_id: str,
+        on_delete: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Soft delete a project and its dedicated collection in one transaction.
+
+        Returns ``(deleted, collection_id)``. When the project owns a dedicated
+        collection it is soft deleted in the same transaction (so it stops
+        occupying the collection quota) and ``on_delete`` runs inside that
+        transaction to release the quota. The physical cleanup of the collection
+        (vector/fulltext indexes, objects) is a separate, pre-existing background
+        task, dispatched by the caller *after* the commit.
+        """
+
+        async def _operation(session: AsyncSession):
+            stmt = select(NovelProject).where(
+                NovelProject.id == project_id,
+                NovelProject.user_id == user_id,
+                NovelProject.gmt_deleted.is_(None),
+            )
+            project = (await session.execute(stmt)).scalars().first()
+            if project is None:
+                return False, None
+
+            now = utc_now()
+            project.gmt_deleted = now
+            collection_id = project.collection_id
+
+            if collection_id:
+                collection = (
+                    (
+                        await session.execute(
+                            select(Collection).where(
+                                Collection.id == collection_id,
+                                Collection.user == user_id,
+                                Collection.status != CollectionStatus.DELETED,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if collection is not None:
+                    collection.status = CollectionStatus.DELETED
+                    collection.gmt_deleted = now
+                    session.add(collection)
+                    if on_delete is not None:
+                        await on_delete(session)
+
+            await session.flush()
+            return True, collection_id
+
+        return await self.execute_with_transaction(_operation)
+
 
 class AsyncNovelVolumeRepositoryMixin(AsyncRepositoryProtocol):
     async def create_novel_volume(self, volume: NovelVolume) -> NovelVolume:
@@ -406,6 +554,13 @@ class AsyncNovelVolumeRepositoryMixin(AsyncRepositoryProtocol):
     async def update_novel_volume(
         self, volume_id: str, project_id: str, values: Dict[str, object]
     ) -> Optional[NovelVolume]:
+        """Apply ``values`` to a volume; keys absent from ``values`` are unchanged.
+
+        Every key that *is* present is applied, so an explicit ``None`` clears a
+        nullable column (``description``). Callers that only want to change some
+        fields must omit the others instead of passing ``None``.
+        """
+
         async def _operation(session: AsyncSession):
             stmt = select(NovelVolume).where(NovelVolume.id == volume_id, NovelVolume.project_id == project_id)
             result = await session.execute(stmt)
@@ -414,8 +569,7 @@ class AsyncNovelVolumeRepositoryMixin(AsyncRepositoryProtocol):
                 return None
 
             for key, value in values.items():
-                if value is not None:
-                    setattr(volume, key, value)
+                setattr(volume, key, value)
 
             await session.flush()
             await session.refresh(volume)
@@ -570,6 +724,15 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
     async def update_novel_chapter(
         self, chapter_id: str, project_id: str, values: Dict[str, object]
     ) -> Optional[NovelChapter]:
+        """Apply ``values`` to a chapter; keys absent from ``values`` are unchanged.
+
+        Every key that *is* present is applied, so ``{"volume_id": None}`` really
+        moves the chapter out of its volume (and ``{"summary": None}`` clears the
+        summary). This is the fix for the previous "``None`` means no change"
+        behaviour, which made explicit detachment impossible; callers that only
+        want a partial update must omit the untouched fields.
+        """
+
         async def _operation(session: AsyncSession):
             stmt = select(NovelChapter).where(
                 NovelChapter.id == chapter_id,
@@ -582,8 +745,7 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
                 return None
 
             for key, value in values.items():
-                if value is not None:
-                    setattr(chapter, key, value)
+                setattr(chapter, key, value)
 
             await session.flush()
             await session.refresh(chapter)
@@ -592,7 +754,16 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
         return await self.execute_with_transaction(_operation)
 
     async def soft_delete_novel_chapter(self, chapter_id: str, project_id: str) -> bool:
-        """Soft delete a chapter. Revisions are intentionally left untouched."""
+        """Soft delete a chapter and retire its mirror Document.
+
+        Chapter revisions are intentionally left untouched (append-only), and the
+        revision body objects are **not** removed from the object store: a
+        revision's ``content_path`` is immutable history and may be shared. Only
+        the mirror Document (the retrieval pointer) is soft deleted, its indexes
+        are marked for deletion and the document quota it holds is released, all
+        in the same transaction — so a deleted chapter stops being retrievable
+        without losing any historical body.
+        """
 
         async def _operation(session: AsyncSession):
             stmt = select(NovelChapter).where(
@@ -606,6 +777,35 @@ class AsyncNovelChapterRepositoryMixin(AsyncRepositoryProtocol):
                 return False
 
             chapter.gmt_deleted = utc_now()
+            session.add(chapter)
+
+            if chapter.document_id:
+                document = (
+                    (
+                        await session.execute(
+                            select(Document).where(
+                                Document.id == chapter.document_id,
+                                Document.gmt_deleted.is_(None),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                if document is not None:
+                    # Imported lazily: the index manager pulls in the document
+                    # pipeline, which imports this repository module.
+                    from aperag.index.manager import document_index_manager
+                    from aperag.service.quota_service import quota_service
+
+                    await document_index_manager.delete_document_indexes(session=session, document_id=document.id)
+                    now = utc_now()
+                    document.status = DocumentStatus.DELETED
+                    document.gmt_deleted = now
+                    document.gmt_updated = now
+                    session.add(document)
+                    await quota_service.release_quota(document.user, "max_document_count", 1, session)
+
             await session.flush()
             return True
 
