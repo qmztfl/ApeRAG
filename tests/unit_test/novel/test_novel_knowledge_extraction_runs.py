@@ -21,6 +21,7 @@ in-memory SQLite ``novel_session``; only the completion model is a controllable
 stand-in and Celery dispatch is replaced by a recording stub.
 """
 
+import asyncio
 import json
 from datetime import timedelta
 
@@ -36,16 +37,23 @@ from aperag.exceptions import NovelChapterNotFoundException, NovelInvalidOperati
 from aperag.novel.content_store import NovelContentStore
 from aperag.novel.diff import count_words, sha256_hex
 from aperag.novel.knowledge_models import (
+    AnalysisSource,
+    EvidenceType,
     ExtractionRunStatus,
+    KnowledgeReviewStatus,
     NovelEntity,
     NovelEntityAlias,
+    NovelEntityType,
     NovelEvidence,
     NovelKnowledgeExtractionRun,
     NovelRelationship,
 )
+from aperag.novel.knowledge_segmentation import SegmentationConfig, segment_content
 from aperag.novel.models import ChapterRevision, RevisionSourceType
 from aperag.objectstore.local import AsyncLocal, LocalConfig
 from aperag.service.novel_chapter_service import NovelChapterService
+from aperag.service.novel_entity_service import NovelEntityService
+from aperag.service.novel_evidence_service import NovelEvidenceService
 from aperag.service.novel_knowledge_extraction_run_service import (
     DEFAULT_PROMPT_VERSION,
     NovelKnowledgeExtractionRunService,
@@ -166,17 +174,18 @@ def dispatched(monkeypatch):
     return calls
 
 
-def _service(novel_session, content_store, completion=None):
+def _service(novel_session, content_store, completion=None, *, lease_seconds=RUN_LEASE_SECONDS, heartbeat=120.0):
     return NovelKnowledgeExtractionRunService(
         session=novel_session,
         content_store=content_store,
         completion_service=completion,
-        lease_seconds=RUN_LEASE_SECONDS,
+        lease_seconds=lease_seconds,
+        lease_heartbeat_seconds=heartbeat,
     )
 
 
-async def _make_project(project_service, title="Novel"):
-    return await project_service.create_project(user_id=USER, title=title)
+async def _make_project(project_service, title="Novel", settings=None):
+    return await project_service.create_project(user_id=USER, title=title, settings=settings)
 
 
 async def _make_chapter(chapter_service, project_id, title="第一章"):
@@ -202,8 +211,8 @@ async def _make_revision(db_ops, content_store, chapter, content=BODY, *, number
     return revision
 
 
-async def _setup_chapter(db_ops, content_store, project_service, chapter_service, content=BODY):
-    project = await _make_project(project_service)
+async def _setup_chapter(db_ops, content_store, project_service, chapter_service, content=BODY, *, settings=None):
+    project = await _make_project(project_service, settings=settings)
     chapter = await _make_chapter(chapter_service, project.id)
     revision = await _make_revision(db_ops, content_store, chapter, content)
     return project, chapter, revision
@@ -417,6 +426,8 @@ async def test_succeeded_run_is_never_sent_to_the_model_twice(
     payload = await service.execute_run(created.run.id)
     assert payload["status"] == "completed"
     assert payload["counts"]["entities_created"] == 2
+    assert payload["counts"]["segmentation"]["mode"] == "chapter"
+    assert payload["counts"]["prompt"]["template"] == "v2-chapter"
     assert len(completion.prompts) == 1
     assert await _count(novel_session, NovelEntity) == 2
     assert await _count(novel_session, NovelEvidence) == 2
@@ -643,3 +654,368 @@ async def test_extraction_run_api_flow(
     assert batch.status_code == 200, batch.text
     assert batch.json()["requested"] == 1
     assert batch.json()["created"] == 0  # the queued run is reused
+
+
+# --------------------------------------------------------------------------- #
+# 7. Long-chapter segmentation, offsets and dedupe (M2.7.3)
+# --------------------------------------------------------------------------- #
+SEGMENT_SETTINGS = {
+    "knowledge_segment_threshold_chars": 1000,
+    "knowledge_segment_max_chars": 500,
+    "knowledge_segment_overlap_chars": 100,
+}
+SEGMENT_MARKER = "重叠标记句"
+
+
+def _long_body():
+    """Long body whose marker sits inside the first two segments' overlap.
+
+    Every block is exactly 160 characters joined by blank lines, so paragraph
+    boundaries fall at 160, 322, 484, ... With ``max_chars=500`` the first
+    window ends at 486 and the second segment starts at 386; the marker at 424
+    is therefore quoted by both segments.
+    """
+    blocks = [
+        "甲" * 160,
+        "乙" * 160,
+        "丁" * 100 + SEGMENT_MARKER + "戊" * (160 - 100 - len(SEGMENT_MARKER)),
+        "己" * 160,
+        "庚" * 160,
+        "辛" * 160,
+        "壬" * 160,
+        "癸" * 160,
+    ]
+    return "\n\n".join(blocks)
+
+
+class MarkerCompletion:
+    """Quotes ``marker`` whenever it occurs in the prompt; records every prompt."""
+
+    def __init__(self, marker=SEGMENT_MARKER, error_on_call=None, delay=0.0):
+        self.marker = marker
+        self.error_on_call = error_on_call
+        self.delay = delay
+        self.prompts = []
+
+    async def agenerate(self, history=None, prompt=None, images=None, memory=False):
+        self.prompts.append(prompt)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error_on_call is not None and len(self.prompts) == self.error_on_call:
+            raise RuntimeError("segment model failure")
+        if self.marker not in prompt:
+            return json.dumps({"entities": [], "aliases": [], "relationships": [], "evidence": []})
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "key": "e1",
+                        "name": "张三",
+                        "entity_type": "CHARACTER",
+                        "description": "师父",
+                        "evidence_keys": ["ev1"],
+                    }
+                ],
+                "aliases": [],
+                "relationships": [],
+                "evidence": [{"key": "ev1", "quote": self.marker, "evidence_type": "NARRATION"}],
+            },
+            ensure_ascii=False,
+        )
+
+
+def _empty_payload():
+    return json.dumps({"entities": [], "aliases": [], "relationships": [], "evidence": []})
+
+
+async def test_long_chapter_is_segmented_and_evidence_maps_to_the_chapter(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    content = _long_body()
+    project, chapter, revision = await _setup_chapter(
+        db_ops, content_store, project_service, chapter_service, content, settings=SEGMENT_SETTINGS
+    )
+    completion = MarkerCompletion()
+    service = _service(novel_session, content_store, completion)
+    expected = segment_content(content, SegmentationConfig.from_settings(SEGMENT_SETTINGS))
+    assert len(expected) > 1
+
+    created = await service.request_chapter_extraction(project.id, chapter.id, USER)
+    payload = await service.execute_run(created.run.id)
+
+    assert payload["status"] == "completed"
+    assert len(completion.prompts) == len(expected)
+    assert all("【分段说明】" in prompt for prompt in completion.prompts)
+
+    run = await _refresh(novel_session, NovelKnowledgeExtractionRun, created.run.id)
+    assert run.status == ExtractionRunStatus.SUCCEEDED
+    counts = run.result_counts
+    assert counts["segmentation"]["mode"] == "segment"
+    assert counts["segmentation"]["count"] == len(expected)
+    assert counts["segmentation"]["completed"] == len(expected)
+    assert counts["prompt"]["template"] == "v2-segment"
+
+    evidence = (await novel_session.execute(select(NovelEvidence))).scalars().all()
+    assert len(evidence) == 1
+    item = evidence[0]
+    assert item.revision_id == revision.id
+    assert item.quote == SEGMENT_MARKER
+    # The persisted span addresses the original chapter, not the segment.
+    assert content[item.span_start : item.span_end] == SEGMENT_MARKER
+    # The overlap produced the same quote twice; the natural key collapsed it.
+    assert counts["evidence_created"] == 1
+    assert counts["evidence_reused"] >= 1
+    assert await _count(novel_session, NovelEntity) == 1
+    assert counts["entities_created"] == 1
+    assert counts["entities_reused"] >= 1
+
+
+async def test_segment_failure_fails_the_run_without_partial_writes_and_retry_is_idempotent(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    content = _long_body()
+    project, chapter, _revision = await _setup_chapter(
+        db_ops, content_store, project_service, chapter_service, content, settings=SEGMENT_SETTINGS
+    )
+    failing = _service(novel_session, content_store, MarkerCompletion(error_on_call=2))
+    created = await failing.request_chapter_extraction(project.id, chapter.id, USER)
+
+    payload = await failing.execute_run(created.run.id)
+
+    assert payload["status"] == "failed"
+    assert payload["error_code"] == "llm_call_failed"
+    assert payload["segment_index"] == 1
+    failed_run = await _refresh(novel_session, NovelKnowledgeExtractionRun, created.run.id)
+    assert failed_run.status == ExtractionRunStatus.FAILED
+    # Segment 1's evidence exists nowhere: the whole run is all-or-nothing.
+    assert await _count(novel_session, NovelEvidence) == 0
+    assert await _count(novel_session, NovelEntity) == 0
+
+    working = _service(novel_session, content_store, MarkerCompletion())
+    retried = await working.request_chapter_extraction(project.id, chapter.id, USER)
+    assert retried.created is False
+    assert retried.run.id == created.run.id
+    assert retried.run.status == ExtractionRunStatus.PENDING
+
+    assert (await working.execute_run(created.run.id))["status"] == "completed"
+    assert await _count(novel_session, NovelEvidence) == 1
+    assert await _count(novel_session, NovelEntity) == 1
+
+
+async def test_segmentation_settings_change_the_idempotency_key(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    project, chapter, _revision = await _setup_chapter(db_ops, content_store, project_service, chapter_service)
+    service = _service(novel_session, content_store, FakeCompletion(_json()))
+
+    first = await service.request_chapter_extraction(project.id, chapter.id, USER)
+    assert await db_ops.update_novel_project(
+        project.id, USER, {"settings": {"knowledge_segment_threshold_chars": 5000}}
+    )
+    second = await service.request_chapter_extraction(project.id, chapter.id, USER)
+
+    assert second.created is True
+    assert second.run.id != first.run.id
+    assert second.run.idempotency_key != first.run.idempotency_key
+    superseded = await _refresh(novel_session, NovelKnowledgeExtractionRun, first.run.id)
+    assert superseded.status == ExtractionRunStatus.CANCELLED
+
+
+# --------------------------------------------------------------------------- #
+# 8. Cross-chapter confirmed context (M2.7.3)
+# --------------------------------------------------------------------------- #
+async def _create_entity_with_evidence(
+    novel_session, project_id, chapter_id, revision_id, content, name, review_status
+):
+    entity_service = NovelEntityService(session=novel_session)
+    evidence_service = NovelEvidenceService(session=novel_session)
+    entity = await entity_service.create_entity(
+        project_id,
+        USER,
+        entity_type=NovelEntityType.CHARACTER,
+        name=name,
+        analysis_source=AnalysisSource.AI_EXTRACTED,
+        review_status=review_status,
+    )
+    quote = "张三看着李四"
+    start = content.find(quote)
+    evidence = await evidence_service.create_evidence(
+        project_id,
+        USER,
+        evidence_type=EvidenceType.NARRATION,
+        analysis_source=AnalysisSource.AI_EXTRACTED,
+        chapter_id=chapter_id,
+        revision_id=revision_id,
+        quote=quote,
+        span_start=start,
+        span_end=start + len(quote),
+    )
+    await evidence_service.link_entity_evidence(project_id, USER, entity_id=entity.id, evidence_id=evidence.id)
+    entity.has_current_evidence = True
+    await novel_session.flush()
+    return entity
+
+
+async def _second_chapter(db_ops, content_store, chapter_service, project_id, content):
+    chapter = await _make_chapter(chapter_service, project_id, title="第二章")
+    await _make_revision(db_ops, content_store, chapter, content)
+    return chapter
+
+
+async def test_only_confirmed_knowledge_enters_the_prompt(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    project, chapter, revision = await _setup_chapter(db_ops, content_store, project_service, chapter_service)
+    confirmed = await _create_entity_with_evidence(
+        novel_session, project.id, chapter.id, revision.id, BODY, "张三", KnowledgeReviewStatus.CONFIRMED
+    )
+    candidate = await _create_entity_with_evidence(
+        novel_session, project.id, chapter.id, revision.id, BODY, "李四", KnowledgeReviewStatus.CANDIDATE
+    )
+    rejected = await _create_entity_with_evidence(
+        novel_session, project.id, chapter.id, revision.id, BODY, "王五", KnowledgeReviewStatus.REJECTED
+    )
+
+    second = await _second_chapter(
+        db_ops, content_store, chapter_service, project.id, "张三又遇见了李四，也想起了王五。"
+    )
+    completion = FakeCompletion(_empty_payload())
+    service = _service(novel_session, content_store, completion)
+    created = await service.request_chapter_extraction(project.id, second.id, USER)
+
+    payload = await service.execute_run(created.run.id)
+
+    assert payload["status"] == "completed"
+    prompt = completion.prompts[0]
+    assert f"实体ID={confirmed.id}" in prompt
+    assert candidate.id not in prompt
+    assert rejected.id not in prompt
+    run = await _refresh(novel_session, NovelKnowledgeExtractionRun, created.run.id)
+    assert run.result_counts["context"]["entities"] == 1
+    assert run.result_counts["context"]["mode"] == "confirmed"
+
+
+def _bound_payload(entity_id):
+    return json.dumps(
+        {
+            "entities": [
+                {
+                    "key": "e1",
+                    "name": "张三",
+                    "entity_type": "CHARACTER",
+                    "existing_entity_id": entity_id,
+                    "evidence_keys": ["ev1"],
+                }
+            ],
+            "aliases": [],
+            "relationships": [],
+            "evidence": [{"key": "ev1", "quote": "张三看着李四", "evidence_type": "NARRATION"}],
+        },
+        ensure_ascii=False,
+    )
+
+
+async def test_confirmed_entity_binding_reuses_the_entity_instead_of_creating_a_candidate(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    project, chapter, revision = await _setup_chapter(db_ops, content_store, project_service, chapter_service)
+    confirmed = await _create_entity_with_evidence(
+        novel_session, project.id, chapter.id, revision.id, BODY, "张三", KnowledgeReviewStatus.CONFIRMED
+    )
+    second = await _second_chapter(db_ops, content_store, chapter_service, project.id, BODY)
+    service = _service(novel_session, content_store, FakeCompletion(_bound_payload(confirmed.id)))
+
+    created = await service.request_chapter_extraction(project.id, second.id, USER)
+    payload = await service.execute_run(created.run.id)
+
+    assert payload["status"] == "completed"
+    counts = payload["counts"]
+    assert counts["entities_created"] == 0
+    assert counts["entities_reused"] == 1
+    assert await _count(novel_session, NovelEntity) == 1
+    refreshed = await _refresh(novel_session, NovelEntity, confirmed.id)
+    assert refreshed.review_status == KnowledgeReviewStatus.CONFIRMED
+
+
+async def test_unknown_context_entity_id_fails_the_run(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    project, chapter, revision = await _setup_chapter(db_ops, content_store, project_service, chapter_service)
+    await _create_entity_with_evidence(
+        novel_session, project.id, chapter.id, revision.id, BODY, "张三", KnowledgeReviewStatus.CONFIRMED
+    )
+    second = await _second_chapter(db_ops, content_store, chapter_service, project.id, BODY)
+    service = _service(novel_session, content_store, FakeCompletion(_bound_payload("ne_ghost")))
+
+    created = await service.request_chapter_extraction(project.id, second.id, USER)
+    payload = await service.execute_run(created.run.id)
+
+    assert payload["status"] == "failed"
+    assert payload["error_code"] == "invalid_llm_output"
+    assert await _count(novel_session, NovelEntity) == 1
+    assert await _count(novel_session, NovelEvidence) == 1
+
+
+# --------------------------------------------------------------------------- #
+# 9. Lease renewal and fencing (M2.7.3)
+# --------------------------------------------------------------------------- #
+async def test_lease_renewal_only_works_for_the_live_holder(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    project, chapter, _revision = await _setup_chapter(db_ops, content_store, project_service, chapter_service)
+    service = _service(novel_session, content_store, FakeCompletion(_json()))
+    run = (await service.request_chapter_extraction(project.id, chapter.id, USER)).run
+    claimed = await db_ops.claim_extraction_run(run.id, lease_seconds=RUN_LEASE_SECONDS)
+    token = claimed.lease_owner
+    initial_expiry = claimed.lease_expires_at
+
+    assert await db_ops.renew_extraction_run_lease(run.id, "another-worker", lease_seconds=600) is None
+
+    renewed = await db_ops.renew_extraction_run_lease(run.id, token, lease_seconds=600)
+    assert renewed is not None
+    assert renewed.lease_expires_at > initial_expiry
+
+    later = utc_now() + timedelta(seconds=601)
+    assert await db_ops.renew_extraction_run_lease(run.id, token, lease_seconds=600, now=later) is None
+
+    reclaimed = await db_ops.reclaim_expired_extraction_runs(now=later)
+    assert [item.id for item in reclaimed] == [run.id]
+    assert reclaimed[0].status == ExtractionRunStatus.PENDING
+    # A renewed run is never reclaimed while its lease is live.
+    refreshed = await db_ops.claim_extraction_run(run.id, lease_seconds=RUN_LEASE_SECONDS)
+    assert refreshed is not None
+    live = await db_ops.reclaim_expired_extraction_runs(now=utc_now())
+    assert live == []
+
+
+async def test_heartbeat_renews_the_lease_and_stops_after_loss(
+    novel_session, db_ops, content_store, project_service, chapter_service
+):
+    project, chapter, _revision = await _setup_chapter(db_ops, content_store, project_service, chapter_service)
+    service = _service(novel_session, content_store, FakeCompletion(_json()), lease_seconds=1, heartbeat=0.1)
+    run = (await service.request_chapter_extraction(project.id, chapter.id, USER)).run
+    claimed = await db_ops.claim_extraction_run(run.id, lease_seconds=1)
+    token = claimed.lease_owner
+    initial_expiry = claimed.lease_expires_at
+
+    stop = asyncio.Event()
+    lost = []
+    heartbeat = asyncio.create_task(service._lease_heartbeat(run.id, token, stop, lost))
+    await asyncio.sleep(0.35)
+    stop.set()
+    await heartbeat
+
+    assert lost == []
+    refreshed = await _refresh(novel_session, NovelKnowledgeExtractionRun, run.id)
+    assert refreshed.status == ExtractionRunStatus.RUNNING
+    assert refreshed.lease_expires_at > initial_expiry
+
+    # Once Beat reclaimed the run, the old worker's heartbeat reports the loss.
+    await db_ops.reclaim_expired_extraction_runs(now=utc_now() + timedelta(seconds=120))
+    stop = asyncio.Event()
+    lost = []
+    heartbeat = asyncio.create_task(service._lease_heartbeat(run.id, token, stop, lost))
+    await asyncio.sleep(0.25)
+    stop.set()
+    await heartbeat
+    assert lost == [True]

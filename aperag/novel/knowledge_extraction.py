@@ -56,6 +56,14 @@ MAX_RELATIONSHIP_TYPE_LENGTH = 64  # novel_relationship.relationship_type width
 MAX_DESCRIPTION_LENGTH = 4000
 MAX_QUOTE_LENGTH = 2000
 
+#: Prompt template versions. Each constant maps to a real, distinct template:
+#: ``v1`` is the original whole-chapter prompt kept for compatibility, ``v2`` is
+#: the context-aware prompt used for whole-chapter and segmented extraction
+#: (the exact variant is recorded on the run as ``v2-chapter`` / ``v2-segment``).
+PROMPT_VERSION_LEGACY = "v1"
+PROMPT_VERSION_CONTEXT = "v2"
+SUPPORTED_PROMPT_VERSIONS = frozenset({PROMPT_VERSION_LEGACY, PROMPT_VERSION_CONTEXT})
+
 
 class ExtractionValidationError(ValueError):
     """The model output is not a valid, evidence-backed extraction result.
@@ -92,6 +100,8 @@ class ExtractedEntity(BaseModel):
     entity_type: NovelEntityType = NovelEntityType.CHARACTER
     description: Optional[str] = None
     confidence: Optional[float] = Field(None, ge=0, le=1)
+    # Optional opt-in identity binding to an entity of the confirmed context.
+    existing_entity_id: Optional[str] = None
     evidence_keys: List[str] = Field(..., min_length=1)
 
 
@@ -155,6 +165,7 @@ class PlanEntity:
     description: Optional[str]
     confidence: Optional[float]
     evidence_keys: List[str]
+    existing_entity_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +245,51 @@ def build_extraction_prompt(title: str, content: str) -> str:
         f"{content}\n\n"
         f"{_OUTPUT_RULES}"
     )
+
+
+_CONTEXT_OUTPUT_RULES = """
+【实体身份引用（可选）】
+10. 如果【已确认知识】中已有同一个人物/组织，且当前正文明确指向它，可以在该 entity 中增加
+    "existing_entity_id": "<已确认知识中的实体ID>"；仅凭同名不得认定同一人物，存在化名、
+    转世、身份变化等歧义时不要填写，仍然抽取为新的候选实体。
+11. existing_entity_id 只能取自【已确认知识】列出的实体 ID，不得编造；填写后该 entity 的名称
+    仍需来自当前正文，并且仍然必须提供 evidence_keys。
+12. 已确认知识只能帮助识别身份，不是当前章节的原文证据；所有 quote 必须逐字复制自本次提供的正文。"""
+
+
+def build_context_prompt(
+    title: str,
+    content: str,
+    *,
+    context_block: str = "",
+    segment_index: Optional[int] = None,
+    segment_total: Optional[int] = None,
+) -> str:
+    """Build the context-aware (``v2``) extraction prompt.
+
+    Used for whole short chapters and for every segment of a long chapter. When
+    ``segment_index`` is set, the prompt states that the text is one part of the
+    chapter so the model never assumes it sees the whole story, and that quotes
+    must come from this part only.
+    """
+    parts = [
+        "你是一名小说知识抽取助手。请阅读下面的小说章节正文，抽取人物实体、人物别名、"
+        "人物关系以及支持这些结论的原文证据。\n\n",
+    ]
+    if segment_index is not None:
+        total = segment_total or (segment_index + 1)
+        parts.append(
+            "【分段说明】\n"
+            f"当前正文是整章的第 {segment_index + 1}/{total} 段，可能与前后的分段有少量重叠。"
+            "只抽取本段正文中出现的明确事实；quote 必须逐字复制自本段正文，不要引用本段之外的文字。\n\n"
+        )
+    if context_block:
+        parts.append(f"{context_block}\n\n")
+    parts.append(f"【章节标题】\n{title or ''}\n\n")
+    parts.append(f"【章节正文】\n{content}\n\n")
+    parts.append(_OUTPUT_RULES)
+    parts.append(_CONTEXT_OUTPUT_RULES)
+    return "".join(parts)
 
 
 # --------------------------------------------------------------------------- #
@@ -364,7 +420,12 @@ def _validate_evidence_refs(keys: List[str], evidence_keys: set, owner: str, own
     return resolved
 
 
-def build_extraction_plan(output: NovelKnowledgeExtractionOutput, content: str) -> ExtractionPlan:
+def build_extraction_plan(
+    output: NovelKnowledgeExtractionOutput,
+    content: str,
+    *,
+    known_entity_ids: Optional[frozenset] = None,
+) -> ExtractionPlan:
     """Validate the schema output against the body and resolve a write plan.
 
     Checks performed:
@@ -376,7 +437,10 @@ def build_extraction_plan(output: NovelKnowledgeExtractionOutput, content: str) 
     - every entity / alias / relationship references at least one known
       evidence item;
     - alias ``entity_key`` and relationship endpoints resolve to known entities,
-      and a relationship never connects an entity to itself.
+      and a relationship never connects an entity to itself;
+    - an optional ``existing_entity_id`` must be one of ``known_entity_ids``
+      (the confirmed context of this prompt). A hallucinated or foreign id is a
+      validation error, never a silent identity binding.
 
     Raises :class:`ExtractionValidationError` on the first violation. Nothing is
     written by this function.
@@ -404,9 +468,18 @@ def build_extraction_plan(output: NovelKnowledgeExtractionOutput, content: str) 
     _collect_keys(output.aliases, "aliases")
     _collect_keys(output.relationships, "relationships")
 
+    known_ids = frozenset(known_entity_ids or ())
     entity_plan: List[PlanEntity] = []
     for item in output.entities:
         key = item.key.strip()
+        existing_entity_id = None
+        if isinstance(item.existing_entity_id, str) and item.existing_entity_id.strip():
+            existing_entity_id = item.existing_entity_id.strip()
+            if existing_entity_id not in known_ids:
+                raise ExtractionValidationError(
+                    f"entity {key} references an unknown confirmed entity id: {existing_entity_id}",
+                    details={"entity_key": key, "existing_entity_id": existing_entity_id},
+                )
         entity_plan.append(
             PlanEntity(
                 key=key,
@@ -417,6 +490,7 @@ def build_extraction_plan(output: NovelKnowledgeExtractionOutput, content: str) 
                 ),
                 confidence=item.confidence,
                 evidence_keys=_validate_evidence_refs(item.evidence_keys, evidence_keys, "entity", key),
+                existing_entity_id=existing_entity_id,
             )
         )
     entity_keys = {item.key for item in entity_plan}

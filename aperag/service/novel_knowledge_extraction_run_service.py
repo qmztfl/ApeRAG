@@ -48,6 +48,8 @@ Guarantees:
   plan and the ``SUCCEEDED`` state together.
 """
 
+import asyncio
+import contextlib
 import hashlib
 import logging
 import re
@@ -66,12 +68,19 @@ from aperag.exceptions import (
     NovelRevisionNotFoundException,
     ValidationException,
 )
+from aperag.novel.knowledge_extraction import (
+    PROMPT_VERSION_CONTEXT,
+    SUPPORTED_PROMPT_VERSIONS,
+    ExtractionValidationError,
+)
 from aperag.novel.knowledge_models import ExtractionRunStatus, NovelKnowledgeExtractionRun
+from aperag.novel.knowledge_segmentation import SegmentationConfig
 from aperag.novel.repositories import (
     EXTRACTION_RUN_FINALIZE_LEASE_LOST,
     EXTRACTION_RUN_FINALIZE_SUCCEEDED,
 )
 from aperag.service.novel_knowledge_extraction_service import (
+    EXTRACTION_ERROR_INVALID_OUTPUT,
     EXTRACTION_PREPARATION_EMPTY,
     EXTRACTION_STATUS_COMPLETED,
     EXTRACTION_STATUS_EMPTY,
@@ -81,14 +90,16 @@ from aperag.utils.utils import utc_now
 
 logger = logging.getLogger(__name__)
 
-#: Prompt version recorded on a run when the caller does not pick one. Prompt
-#: text itself is unchanged in this phase; the version is part of the
-#: idempotency key so a future prompt upgrade can re-extract the same revision.
-DEFAULT_PROMPT_VERSION = "v1"
+#: Prompt version recorded on a run when the caller does not pick one. ``v2``
+#: is the context-aware prompt (whole-chapter for short chapters, segmented for
+#: long ones); ``v1`` remains available as the legacy whole-chapter prompt.
+DEFAULT_PROMPT_VERSION = PROMPT_VERSION_CONTEXT
 
-#: Fingerprint of the non-prompt extraction configuration. It is part of the
-#: idempotency key; bump it when a configuration change must invalidate runs.
-EXTRACTION_CONFIG_FINGERPRINT = "m2.7.2-default"
+#: Worker lease; also the grace period before a crashed run may be reclaimed.
+DEFAULT_LEASE_SECONDS = 900
+
+#: How often the worker refreshes its lease while a model call is in flight.
+DEFAULT_LEASE_HEARTBEAT_SECONDS = 120.0
 
 #: Hard limits for batch extraction (never create an unbounded amount of work).
 MAX_BATCH_CHAPTERS = 50
@@ -96,9 +107,6 @@ DEFAULT_BATCH_LIMIT = 20
 
 #: Attempt budget of one run row (claim increments ``attempt``).
 MAX_ATTEMPTS = 3
-
-#: Worker lease; also the grace period before a crashed run may be reclaimed.
-DEFAULT_LEASE_SECONDS = 900
 
 #: A PENDING run older than this without being claimed is treated as a lost
 #: dispatch and re-published by Beat (bounded).
@@ -113,22 +121,52 @@ RUNS_DEFAULT_PAGE_SIZE = 20
 #: Machine-readable failure code when preparation (ownership / config) fails.
 EXTRACTION_ERROR_PREPARE = "prepare_failed"
 
+#: Stable fingerprint of all non-prompt extraction configuration. It is part of
+#: the idempotency key; bump it whenever a configuration change must invalidate
+#: previously succeeded runs.
+EXTRACTION_CONFIG_FINGERPRINT = "m2.7.3-default"
+
+#: Fingerprint used when a project has no segmentation settings (the defaults).
+DEFAULT_CONFIG_FINGERPRINT = f"{EXTRACTION_CONFIG_FINGERPRINT}|{SegmentationConfig().fingerprint()}"
+
 _PROMPT_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 
 
 def normalize_prompt_version(value: Optional[str]) -> str:
-    """Return a validated prompt version (``v1`` when omitted)."""
+    """Return a supported prompt version (``v2`` when omitted)."""
     if value is None:
         return DEFAULT_PROMPT_VERSION
     if not isinstance(value, str) or not _PROMPT_VERSION_PATTERN.match(value.strip()):
         raise ValidationException("invalid prompt_version", {"prompt_version": value})
-    return value.strip()
+    normalized = value.strip()
+    if normalized not in SUPPORTED_PROMPT_VERSIONS:
+        raise ValidationException(
+            "unsupported prompt_version",
+            {"prompt_version": value, "supported": sorted(SUPPORTED_PROMPT_VERSIONS)},
+        )
+    return normalized
 
 
-def extraction_idempotency_key(project_id: str, chapter_id: str, revision_id: str, prompt_version: str) -> str:
-    """Stable key of one extraction configuration of one revision."""
-    raw = f"{project_id}|{chapter_id}|{revision_id}|{prompt_version}|{EXTRACTION_CONFIG_FINGERPRINT}"
+def extraction_idempotency_key(
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    prompt_version: str,
+    config_fingerprint: Optional[str] = None,
+) -> str:
+    """Stable key of one extraction configuration of one revision.
+
+    ``config_fingerprint`` carries the segmentation thresholds (and any other
+    configuration that changes what the model sees), so changing them produces
+    a different key instead of silently reusing an old result.
+    """
+    fingerprint = config_fingerprint or DEFAULT_CONFIG_FINGERPRINT
+    raw = f"{project_id}|{chapter_id}|{revision_id}|{prompt_version}|{fingerprint}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _segmentation_fingerprint(settings: Optional[dict]) -> str:
+    return f"{EXTRACTION_CONFIG_FINGERPRINT}|{SegmentationConfig.from_settings(settings).fingerprint()}"
 
 
 def _dispatch_extraction_run(run_id: str) -> None:
@@ -193,12 +231,14 @@ class NovelKnowledgeExtractionRunService:
         content_store=None,
         completion_service=None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        lease_heartbeat_seconds: float = DEFAULT_LEASE_HEARTBEAT_SECONDS,
     ):
         self._session = session
         self.db_ops = async_db_ops if session is None else AsyncDatabaseOps(session)
         self.content_store = content_store
         self.completion_service = completion_service
         self.lease_seconds = lease_seconds
+        self.lease_heartbeat_seconds = lease_heartbeat_seconds
 
     # ------------------------------------------------------------------ #
     # Request paths (API)
@@ -237,7 +277,13 @@ class NovelKnowledgeExtractionRunService:
             raise NovelRevisionNotFoundException(target_revision_id)
 
         version = normalize_prompt_version(prompt_version)
-        key = extraction_idempotency_key(project_id, chapter_id, target_revision_id, version)
+        key = extraction_idempotency_key(
+            project_id,
+            chapter_id,
+            target_revision_id,
+            version,
+            config_fingerprint=_segmentation_fingerprint(getattr(project, "settings", None)),
+        )
 
         existing = await self.db_ops.get_extraction_run_by_idempotency_key(project_id, key)
         if existing is not None:
@@ -382,11 +428,12 @@ class NovelKnowledgeExtractionRunService:
     async def execute_run(self, run_id: str) -> Dict[str, Any]:
         """Claim and execute one run (Celery task body).
 
-        Phases: claim (own transaction) -> read-only preparation -> model call
-        with no transaction open -> one fenced transaction that writes the
-        knowledge plan and the ``SUCCEEDED`` state. Failures are recorded on the
-        run; an unexpected database error propagates (the run stays ``RUNNING``
-        until its lease expires and Beat reclaims it).
+        Phases: claim (own transaction) -> read-only preparation -> model calls
+        with no transaction open (lease renewed by a heartbeat while they run)
+        -> plan validation -> one fenced transaction that writes the knowledge
+        plan and the ``SUCCEEDED`` state. Failures are recorded on the run; an
+        unexpected database error propagates (the run stays ``RUNNING`` until
+        its lease expires and Beat reclaims it).
         """
         run = await self.db_ops.get_extraction_run(run_id)
         if run is None:
@@ -412,13 +459,16 @@ class NovelKnowledgeExtractionRunService:
         chapter_id = claimed.chapter_id
         revision_id = claimed.revision_id
         user_id = claimed.created_by
+        prompt_version = claimed.prompt_version
         lease = claimed.lease_owner
 
         service = NovelKnowledgeExtractionService(
             session=self._session, content_store=self.content_store, completion_service=self.completion_service
         )
         try:
-            preparation = await service.prepare_extraction(project_id, chapter_id, revision_id, user_id)
+            preparation = await service.prepare_extraction(
+                project_id, chapter_id, revision_id, user_id, prompt_version=prompt_version
+            )
         except Exception as exc:  # noqa: BLE001 - recorded on the run, never raised
             logger.warning("knowledge extraction run %s could not be prepared: %s", run_id, exc)
             await self._rollback()
@@ -433,7 +483,7 @@ class NovelKnowledgeExtractionRunService:
                 "error": str(exc),
             }
 
-        # Close the read transaction before the model call.
+        # Close the read transaction before the model calls.
         await self._commit()
 
         if preparation.status == EXTRACTION_PREPARATION_EMPTY:
@@ -447,7 +497,11 @@ class NovelKnowledgeExtractionRunService:
             await self._commit()
             return self._finalize_payload(run_id, finalized, empty=True)
 
-        generated = await service.generate_plan(preparation)
+        # Long model calls must not outlive the lease: refresh it in the
+        # background and refuse to persist if the lease is lost meanwhile.
+        generated, lease_lost = await self._generate_with_heartbeat(run_pk, lease, preparation)
+        if lease_lost:
+            return {"run_id": run_id, "status": "lease_lost"}
         if generated.failed:
             await self.db_ops.fail_extraction_run(
                 run_pk,
@@ -458,14 +512,52 @@ class NovelKnowledgeExtractionRunService:
                 provider_snapshot=preparation.provider_snapshot,
             )
             await self._commit()
-            return {
+            payload = {
                 "run_id": run_id,
                 "status": "failed",
                 "error_code": generated.error_code,
                 "error": generated.error,
             }
+            if generated.segment_index is not None:
+                payload["segment_index"] = generated.segment_index
+            return payload
 
         plan = generated.plan
+        try:
+            await service.verify_plan_for_persist(plan, preparation.content, project_id)
+        except ExtractionValidationError as exc:
+            logger.warning("knowledge extraction plan for run %s is not persistable: %s", run_id, exc)
+            await self.db_ops.fail_extraction_run(
+                run_pk,
+                lease,
+                error_code=EXTRACTION_ERROR_INVALID_OUTPUT,
+                error_message=str(exc),
+                model_snapshot=preparation.model_snapshot,
+                provider_snapshot=preparation.provider_snapshot,
+            )
+            await self._commit()
+            return {
+                "run_id": run_id,
+                "status": "failed",
+                "error_code": EXTRACTION_ERROR_INVALID_OUTPUT,
+                "error": str(exc),
+            }
+
+        # Make sure the lease is still ours right before the finalize fence.
+        if not await self._renew_lease(run_pk, lease):
+            return {"run_id": run_id, "status": "lease_lost"}
+
+        result_counts: Dict[str, object] = {
+            "status": EXTRACTION_STATUS_COMPLETED,
+            "prompt": {"requested": prompt_version, "template": generated.template},
+            "segmentation": generated.segmentation,
+            "context": {
+                "mode": "confirmed",
+                "entities": generated.context_entities,
+                "relationships": generated.context_relationships,
+                "truncated": generated.context_truncated,
+            },
+        }
 
         async def _persist(session: AsyncSession) -> Dict[str, object]:
             persist_service = NovelKnowledgeExtractionService(
@@ -480,8 +572,9 @@ class NovelKnowledgeExtractionRunService:
                 user_id=user_id,
                 run_id=run_pk,
                 plan=plan,
+                chapter_content=preparation.content,
             )
-            return {"status": EXTRACTION_STATUS_COMPLETED, **stats}
+            return {**result_counts, **stats}
 
         finalized = await self.db_ops.finalize_extraction_run_atomic(
             run_pk,
@@ -528,6 +621,57 @@ class NovelKnowledgeExtractionRunService:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
+    async def _generate_with_heartbeat(self, run_id: str, lease: str, preparation):
+        """Run the model calls while refreshing the lease in the background.
+
+        Returns ``(plan_result, lease_lost)``. The heartbeat can only renew with
+        the current fencing token and an unexpired lease, so Beat never reclaims
+        a run that is actively extracting, and a stale worker notices the loss
+        before it tries to persist anything.
+        """
+        stop = asyncio.Event()
+        lost: List[bool] = []
+        heartbeat = asyncio.create_task(self._lease_heartbeat(run_id, lease, stop, lost))
+        try:
+            service = NovelKnowledgeExtractionService(
+                session=self._session,
+                content_store=self.content_store,
+                completion_service=self.completion_service,
+            )
+            generated = await service.generate_plan(preparation)
+        finally:
+            stop.set()
+            with contextlib.suppress(Exception):
+                await heartbeat
+        if lost:
+            logger.warning("knowledge extraction run %s lost its lease during the model call", run_id)
+            return None, True
+        return generated, False
+
+    async def _lease_heartbeat(self, run_id: str, lease: str, stop: asyncio.Event, lost: List[bool]) -> None:
+        interval = max(0.05, float(self.lease_heartbeat_seconds))
+        while True:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                renewed = await self._renew_lease(run_id, lease)
+            except Exception as exc:  # noqa: BLE001 - the worker must stop, not crash the loop
+                logger.warning("could not renew the lease of extraction run %s: %s", run_id, exc)
+                await self._rollback()
+                lost.append(True)
+                return
+            if not renewed:
+                lost.append(True)
+                return
+
+    async def _renew_lease(self, run_id: str, lease: str) -> bool:
+        renewed = await self.db_ops.renew_extraction_run_lease(run_id, lease, lease_seconds=self.lease_seconds)
+        await self._commit()
+        return renewed is not None
+
     async def _reuse_or_requeue(self, existing: NovelKnowledgeExtractionRun, project_id: str) -> ExtractionRunRequest:
         if existing.status in (ExtractionRunStatus.FAILED, ExtractionRunStatus.CANCELLED):
             requeued = await self.db_ops.requeue_extraction_run(existing.id, project_id)

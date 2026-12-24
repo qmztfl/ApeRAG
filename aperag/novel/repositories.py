@@ -4215,6 +4215,136 @@ class AsyncNovelKnowledgeCandidateQueryRepositoryMixin(AsyncRepositoryProtocol):
 
         return await self._execute_query(_query)
 
+    # ------------------------------------------------------------------ #
+    # Confirmed-knowledge context for extraction (M2.7.3)
+    # ------------------------------------------------------------------ #
+    async def list_confirmed_entities_with_current_evidence(
+        self, project_id: str, *, limit: int = 200
+    ) -> List[knowledge.NovelEntity]:
+        """Confirmed, live, non-merged entities that still have valid evidence.
+
+        This is the only entity set the extraction prompt may receive as
+        cross-chapter context: candidates, rejected rows, soft-deleted rows,
+        merged entities and rows whose evidence went stale are all excluded.
+        """
+
+        async def _query(session: AsyncSession):
+            valid_evidence = exists(
+                select(1)
+                .select_from(knowledge.NovelEntityEvidence)
+                .join(
+                    knowledge.NovelEvidence,
+                    knowledge.NovelEvidence.id == knowledge.NovelEntityEvidence.evidence_id,
+                )
+                .where(
+                    knowledge.NovelEntityEvidence.entity_id == knowledge.NovelEntity.id,
+                    knowledge.NovelEntityEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+                )
+            )
+            result = await session.execute(
+                select(knowledge.NovelEntity)
+                .where(
+                    knowledge.NovelEntity.project_id == project_id,
+                    knowledge.NovelEntity.gmt_deleted.is_(None),
+                    knowledge.NovelEntity.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+                    knowledge.NovelEntity.merged_into_entity_id.is_(None),
+                    knowledge.NovelEntity.has_current_evidence.is_(True),
+                    valid_evidence,
+                )
+                .order_by(knowledge.NovelEntity.name.asc(), knowledge.NovelEntity.id.asc())
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_confirmed_aliases_for_entities(
+        self, project_id: str, entity_ids: List[str], *, limit: int = 400
+    ) -> List[knowledge.NovelEntityAlias]:
+        """Confirmed, ACTIVE aliases (with valid evidence) of the given entities."""
+        if not entity_ids:
+            return []
+
+        async def _query(session: AsyncSession):
+            valid_evidence = exists(
+                select(1)
+                .select_from(knowledge.NovelEntityAliasEvidence)
+                .join(
+                    knowledge.NovelEvidence,
+                    knowledge.NovelEvidence.id == knowledge.NovelEntityAliasEvidence.evidence_id,
+                )
+                .where(
+                    knowledge.NovelEntityAliasEvidence.alias_id == knowledge.NovelEntityAlias.id,
+                    knowledge.NovelEntityAliasEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+                )
+            )
+            result = await session.execute(
+                select(knowledge.NovelEntityAlias)
+                .where(
+                    knowledge.NovelEntityAlias.project_id == project_id,
+                    knowledge.NovelEntityAlias.entity_id.in_(entity_ids),
+                    knowledge.NovelEntityAlias.gmt_deleted.is_(None),
+                    knowledge.NovelEntityAlias.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+                    knowledge.NovelEntityAlias.state == knowledge.AssertionState.ACTIVE,
+                    valid_evidence,
+                )
+                .order_by(knowledge.NovelEntityAlias.alias_text.asc(), knowledge.NovelEntityAlias.id.asc())
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
+    async def list_confirmed_relationships_for_entities(
+        self, project_id: str, entity_ids: List[str], *, limit: int = 200
+    ) -> List[knowledge.NovelRelationship]:
+        """Confirmed, ACTIVE relationships (with valid evidence) between the given entities."""
+        if not entity_ids:
+            return []
+
+        async def _query(session: AsyncSession):
+            valid_evidence = exists(
+                select(1)
+                .select_from(knowledge.NovelRelationshipEvidence)
+                .join(
+                    knowledge.NovelEvidence,
+                    knowledge.NovelEvidence.id == knowledge.NovelRelationshipEvidence.evidence_id,
+                )
+                .where(
+                    knowledge.NovelRelationshipEvidence.relationship_id == knowledge.NovelRelationship.id,
+                    knowledge.NovelRelationshipEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.project_id == project_id,
+                    knowledge.NovelEvidence.gmt_deleted.is_(None),
+                    knowledge.NovelEvidence.validity_status == knowledge.EvidenceValidityStatus.VALID,
+                )
+            )
+            result = await session.execute(
+                select(knowledge.NovelRelationship)
+                .where(
+                    knowledge.NovelRelationship.project_id == project_id,
+                    knowledge.NovelRelationship.source_entity_id.in_(entity_ids),
+                    knowledge.NovelRelationship.target_entity_id.in_(entity_ids),
+                    knowledge.NovelRelationship.gmt_deleted.is_(None),
+                    knowledge.NovelRelationship.review_status == knowledge.KnowledgeReviewStatus.CONFIRMED,
+                    knowledge.NovelRelationship.state == knowledge.AssertionState.ACTIVE,
+                    valid_evidence,
+                )
+                .order_by(
+                    knowledge.NovelRelationship.relationship_type.asc(),
+                    knowledge.NovelRelationship.id.asc(),
+                )
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+        return await self._execute_query(_query)
+
 
 # --------------------------------------------------------------------------- #
 # Knowledge extraction runs (M2.7.2)
@@ -4403,6 +4533,57 @@ class AsyncNovelKnowledgeExtractionRunRepositoryMixin(AsyncRepositoryProtocol):
                     attempt=knowledge.NovelKnowledgeExtractionRun.attempt + 1,
                     started_at=now,
                     lease_owner=token,
+                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    gmt_updated=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                return None
+            return (
+                (
+                    await session.execute(
+                        select(knowledge.NovelKnowledgeExtractionRun)
+                        .where(knowledge.NovelKnowledgeExtractionRun.id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+
+        return await self.execute_with_transaction(_operation)
+
+    async def renew_extraction_run_lease(
+        self,
+        run_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: int = 900,
+        now: Optional[datetime] = None,
+    ) -> Optional[knowledge.NovelKnowledgeExtractionRun]:
+        """Extend the lease of the *current* holder (``RUNNING`` + live lease).
+
+        Only the worker that still owns an unexpired lease can renew, so a stale
+        worker can never revive itself after Beat reclaimed the run, and Beat can
+        never reclaim a run whose lease was just renewed (the reclaim predicate
+        requires ``lease_expires_at <= now``).
+        """
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        now = now or utc_now()
+
+        async def _operation(session: AsyncSession):
+            result = await session.execute(
+                update(knowledge.NovelKnowledgeExtractionRun)
+                .where(
+                    knowledge.NovelKnowledgeExtractionRun.id == run_id,
+                    knowledge.NovelKnowledgeExtractionRun.status == knowledge.ExtractionRunStatus.RUNNING,
+                    knowledge.NovelKnowledgeExtractionRun.lease_owner == lease_token,
+                    knowledge.NovelKnowledgeExtractionRun.lease_expires_at.isnot(None),
+                    knowledge.NovelKnowledgeExtractionRun.lease_expires_at > now,
+                )
+                .values(
                     lease_expires_at=now + timedelta(seconds=lease_seconds),
                     gmt_updated=now,
                 )
