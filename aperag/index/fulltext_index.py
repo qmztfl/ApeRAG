@@ -546,6 +546,13 @@ async def extract_keywords(text: str, ctx: Dict[str, Any]) -> List[str]:
     return []
 
 
+def index_exists(index: str) -> bool:
+    """Whether the fulltext index of a collection already exists."""
+    config = _create_es_client_config()
+    es = Elasticsearch(settings.es_host, **config)
+    return bool(es.indices.exists(index=index).body)
+
+
 def create_index(index: str):
     """Create ES index with proper mapping for chunks"""
     config = _create_es_client_config()

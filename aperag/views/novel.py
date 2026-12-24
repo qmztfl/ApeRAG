@@ -601,8 +601,11 @@ async def initialize_novel_project_collection_view(
     """Give a legacy project (``collection_id IS NULL``) its knowledge base.
 
     Idempotent: an already bound project is returned unchanged with
-    ``created=false`` and its existing collection id, so the call is safe to
-    repeat (e.g. after a retryable failure).
+    ``created=false`` and its existing collection id. For an already bound
+    project the call also re-dispatches the idempotent physical initialization of
+    the collection, so it doubles as the recovery entry point when the first
+    initialization failed or never reached the task queue; existing indexes are
+    never dropped or rebuilt.
     """
     project, created = await service.initialize_project_collection(project_id, str(user.id))
     item = _project_item(project)

@@ -99,17 +99,40 @@ class QdrantVectorStoreConnector(VectorStoreConnector):
         if ids:
             self.store.delete_nodes(ids)
 
+    def collection_exists(self, **kwargs: Any) -> bool:
+        return bool(self.client.collection_exists(collection_name=self.collection_name))
+
     def create_collection(self, **kwargs: Any):
+        """Create the collection only when it does not exist yet.
+
+        This is deliberately **non-destructive**: ``create_collection`` is also
+        reached by retried/duplicated initialization tasks, and re-creating an
+        existing collection would silently drop every vector already stored in
+        it. An existing collection is left untouched (its vector size is not
+        verified here), so a repeated initialization is a no-op.
+        """
         vector_size = kwargs.get("vector_size")
         from qdrant_client.http import models as rest
+        from qdrant_client.http.exceptions import UnexpectedResponse
 
-        self.client.recreate_collection(
-            collection_name=self.collection_name,
-            vectors_config=rest.VectorParams(
-                size=vector_size,
-                distance=rest.Distance.COSINE,
-            ),
-        )
+        if self.collection_exists():
+            logger.warning("collection %s already exists, skip creating it", self.collection_name)
+            return
+
+        try:
+            self.client.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=rest.VectorParams(
+                    size=vector_size,
+                    distance=rest.Distance.COSINE,
+                ),
+            )
+        except UnexpectedResponse as e:
+            # A concurrent initialization created it first: still a no-op.
+            if e.status_code == 409:
+                logger.warning("collection %s was created concurrently", self.collection_name)
+                return
+            raise
 
     def delete_collection(self, **kwargs: Any):
         self.client.delete_collection(collection_name=self.collection_name)

@@ -14,7 +14,7 @@
 
 import logging
 from datetime import timedelta
-from typing import Any
+from typing import Any, Optional
 
 from asgiref.sync import Dict, async_to_sync
 from sqlalchemy import and_, select
@@ -25,7 +25,7 @@ from aperag.db import models as db_models
 from aperag.db.models import CollectionStatus
 from aperag.db.ops import db_ops
 from aperag.graph import lightrag_manager
-from aperag.index.fulltext_index import create_index, delete_index
+from aperag.index.fulltext_index import create_index, delete_index, index_exists
 from aperag.llm.embed.base_embedding import get_collection_embedding_service_sync
 from aperag.objectstore.base import get_object_store
 from aperag.schema.utils import parseCollectionConfig
@@ -46,6 +46,14 @@ class CollectionTask:
         """
         Initialize a new collection with all required components
 
+        The operation is idempotent and non-destructive: the physical state of
+        the collection (vector collection / fulltext index) is inspected first
+        and only the missing pieces are created. Re-running it on an already
+        initialized collection touches nothing, and an existing index is never
+        dropped or rebuilt. When the state cannot be determined (a store is
+        unreachable) nothing is written at all: the task fails so Celery retries
+        it later instead of gambling on a destructive re-create.
+
         Args:
             collection_id: Collection ID to initialize
             document_user_quota: User quota for documents
@@ -60,27 +68,63 @@ class CollectionTask:
             if not collection or collection.status == CollectionStatus.DELETED:
                 return TaskResult(success=False, error=f"Collection {collection_id} not found or deleted")
 
-            # Initialize vector database connections
-            self._initialize_vector_databases(collection_id, collection)
+            state = self._inspect_initialization_state(collection_id)
+            if state is None:
+                return TaskResult(
+                    success=False,
+                    error=f"Cannot determine the index state of collection {collection_id}, refusing to modify it",
+                )
 
-            # Initialize fulltext index
-            self._initialize_fulltext_index(collection_id)
+            created = []
+            if state["vector"]:
+                logger.info(f"Vector collection of {collection_id} already exists, skipping")
+            else:
+                self._initialize_vector_databases(collection_id, collection)
+                created.append("vector")
+
+            if state["fulltext"]:
+                logger.info(f"Fulltext index of {collection_id} already exists, skipping")
+            else:
+                self._initialize_fulltext_index(collection_id)
+                created.append("fulltext")
 
             # Update collection status
             collection.status = CollectionStatus.ACTIVE
             db_ops.update_collection(collection)
 
-            logger.info(f"Successfully initialized collection {collection_id}")
+            logger.info(f"Successfully initialized collection {collection_id}, created: {created or 'nothing'}")
 
             return TaskResult(
                 success=True,
-                data={"collection_id": collection_id, "status": "initialized"},
+                data={"collection_id": collection_id, "status": "initialized", "created": created},
                 metadata={"document_user_quota": document_user_quota},
             )
 
         except Exception as e:
             logger.error(f"Failed to initialize collection {collection_id}: {str(e)}")
             return TaskResult(success=False, error=f"Collection initialization failed: {str(e)}")
+
+    def _inspect_initialization_state(self, collection_id: str) -> Optional[dict[str, bool]]:
+        """Probe which physical parts of a collection already exist.
+
+        Returns ``None`` when a probe fails: the caller must then leave the
+        collection untouched (conservative strategy) rather than assume it is
+        empty.
+        """
+        try:
+            vector_exists = self._vector_collection_exists(collection_id)
+            fulltext_exists = index_exists(generate_fulltext_index_name(collection_id))
+        except Exception as e:
+            logger.warning(f"Failed to inspect collection {collection_id} state: {e}")
+            return None
+        return {"vector": vector_exists, "fulltext": fulltext_exists}
+
+    def _vector_collection_exists(self, collection_id: str) -> bool:
+        """Whether the vector collection of ``collection_id`` exists."""
+        vector_db_conn = get_vector_db_connector(
+            collection=generate_vector_db_collection_name(collection_id=collection_id)
+        )
+        return vector_db_conn.connector.collection_exists()
 
     def delete_collection(self, collection_id: str) -> TaskResult:
         """

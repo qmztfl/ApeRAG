@@ -22,6 +22,16 @@ class VectorStoreConnector(ABC):
     def delete(self, **delete_kwargs: Any):
         pass
 
+    def collection_exists(self, **kwargs: Any) -> bool:
+        """Whether the backing collection already exists in the store.
+
+        Optional capability used to decide if a collection still needs to be
+        created. Connectors that cannot probe their store must leave this
+        raising: callers treat it as an *unknown* state and must never fall back
+        to a destructive re-create.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def create_collection(self, **create_kwargs: Any):
         pass

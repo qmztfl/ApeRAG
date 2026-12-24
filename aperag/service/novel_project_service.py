@@ -24,7 +24,11 @@ project:
   transaction (plus quota consumption), so a project is never observable
   without a usable knowledge base;
 - ``initialize_project_collection`` gives legacy projects (``collection_id IS
-  NULL``) the same knowledge base, idempotently;
+  NULL``) the same knowledge base, idempotently; on an already bound project it
+  re-dispatches the (idempotent, non-destructive) initialization instead;
+- the dedicated collection uses a novel specific config: knowledge graph
+  extraction off, every other switch at the global default
+  (see :func:`_build_dedicated_collection_config`);
 - ``patch_project`` lets an advanced user bind an existing *empty* collection,
   guarded by the ``uq_novel_project_collection`` unique constraint;
 - ``delete_project`` soft deletes the project and its dedicated collection in
@@ -68,11 +72,28 @@ MAX_PROJECT_PAGE_SIZE = 100
 PATCHABLE_PROJECT_FIELDS = {"title", "description", "genre", "settings", "collection_id"}
 
 
+def _build_dedicated_collection_config() -> CollectionConfig:
+    """Config of a novel project's dedicated collection.
+
+    The novel collection is isolated from the global default on exactly one
+    switch: knowledge graph extraction is disabled. Chapter bodies are long
+    narrative text whose entity extraction is expensive and is superseded by the
+    novel knowledge-candidate pipeline, so the collection graph index is dead
+    weight. Every other switch keeps its global default, so vector/fulltext
+    indexing, retrieval and chapter Document sync behave exactly like a
+    user-created collection.
+
+    The defaults of :class:`CollectionConfig` are intentionally **not** changed:
+    user-created collections keep ``enable_knowledge_graph=True``.
+    """
+    return CollectionConfig(enable_knowledge_graph=False)
+
+
 def _build_dedicated_collection(user_id: str, title: str) -> Collection:
     """Build (but do not persist) the dedicated collection of a project.
 
-    The collection is a regular ACTIVE DOCUMENT collection with the default
-    config, i.e. exactly what a user-created collection looks like, so the
+    The collection is a regular ACTIVE DOCUMENT collection with the novel
+    specific config (see :func:`_build_dedicated_collection_config`), so the
     existing indexing/retrieval pipeline applies unchanged.
     """
     return Collection(
@@ -81,7 +102,7 @@ def _build_dedicated_collection(user_id: str, title: str) -> Collection:
         description="Novel project knowledge base",
         type=CollectionType.DOCUMENT,
         status=CollectionStatus.ACTIVE,
-        config=dumpCollectionConfig(CollectionConfig()),
+        config=dumpCollectionConfig(_build_dedicated_collection_config()),
     )
 
 
@@ -258,7 +279,7 @@ class NovelProjectService:
         except IntegrityError as exc:  # pragma: no cover - fresh ids cannot collide
             raise NovelCollectionAlreadyLinkedException(collection.id) from exc
 
-        await self._after_collection_created(project, collection.id, user_id)
+        await self._enqueue_collection_initialization(collection.id, user_id)
         return project
 
     def _collection_quota_consumer(self, user_id: str):
@@ -271,21 +292,31 @@ class NovelProjectService:
 
         return _consume
 
-    async def _after_collection_created(self, project: NovelProject, collection_id: str, user_id: str) -> None:
-        """Dispatch the physical initialization of a freshly created collection."""
+    async def _enqueue_collection_initialization(self, collection_id: str, user_id: str) -> None:
+        """Dispatch the physical initialization of a collection.
+
+        The task is idempotent and non-destructive, so this is also the recovery
+        path of a collection whose first initialization failed or was never
+        enqueued: it inspects the existing indexes and only creates what is
+        missing instead of re-creating anything.
+        """
         document_quota = await self.db_ops.query_user_quota(user_id, QuotaType.MAX_DOCUMENT_COUNT)
         _dispatch_collection_initialization(collection_id, document_quota)
 
     async def initialize_project_collection(self, project_id: str, user_id: str) -> Tuple[NovelProject, bool]:
-        """Give a legacy project (``collection_id IS NULL``) its dedicated collection.
+        """Give a project its dedicated collection, or repair an existing one.
 
-        Returns ``(project, created)``. The call is idempotent: when the project
-        already owns a collection nothing is created, nothing is overwritten and
-        ``created`` is ``False``. The collection insert and the binding commit in
-        the same transaction, so a failure can never leave a half-bound project.
+        Returns ``(project, created)``. When the project has no collection yet it
+        is created and bound in one transaction with the quota consumed, so a
+        failure can never leave a half-bound project. When it already owns a
+        collection nothing is created or overwritten (``created`` is ``False``)
+        and the physical initialization is re-dispatched instead: the task is
+        idempotent, so this is the safe recovery path for an initialization that
+        previously failed or never reached the broker.
         """
         project = await self.get_project(project_id, user_id)
         if project.collection_id is not None:
+            await self._enqueue_collection_initialization(project.collection_id, user_id)
             return project, False
 
         collection = _build_dedicated_collection(user_id, project.title)
@@ -299,7 +330,7 @@ class NovelProjectService:
             raise NovelProjectNotFoundException(project_id)
 
         if created:
-            await self._after_collection_created(bound_project, collection.id, user_id)
+            await self._enqueue_collection_initialization(collection.id, user_id)
         return bound_project, created
 
     async def get_project(self, project_id: str, user_id: str) -> NovelProject:
