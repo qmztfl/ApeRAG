@@ -1,8 +1,6 @@
 import {
-  PageContainer,
   PageContent,
   PageDescription,
-  PageHeader,
   PageTitle,
 } from '@/components/page-container';
 import { Button } from '@/components/ui/button';
@@ -33,23 +31,18 @@ export default async function Page({
   const page_novel_knowledge = await getTranslations('page_novel_knowledge');
 
   return (
-    <PageContainer>
-      <PageHeader
-        breadcrumbs={[{ title: page_novel_knowledge('metadata.title') }]}
-      />
-      <PageContent>
-        <Button asChild variant="ghost" size="sm" className="w-fit">
-          <Link href={`/workspace/novel/projects/${projectId}`}>
-            <ArrowLeft />
-            {page_novel_knowledge('back')}
-          </Link>
-        </Button>
-        <PageTitle>{page_novel_knowledge('metadata.title')}</PageTitle>
-        <PageDescription>
-          {page_novel_knowledge('metadata.description')}
-        </PageDescription>
-        <KnowledgeCandidateReview projectId={projectId} />
-      </PageContent>
-    </PageContainer>
+    <PageContent>
+      <Button asChild variant="ghost" size="sm" className="w-fit">
+        <Link href={`/workspace/novel/projects/${projectId}`}>
+          <ArrowLeft />
+          {page_novel_knowledge('back')}
+        </Link>
+      </Button>
+      <PageTitle>{page_novel_knowledge('metadata.title')}</PageTitle>
+      <PageDescription>
+        {page_novel_knowledge('metadata.description')}
+      </PageDescription>
+      <KnowledgeCandidateReview projectId={projectId} />
+    </PageContent>
   );
 }

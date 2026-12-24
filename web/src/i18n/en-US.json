@@ -1100,6 +1100,12 @@
       },
       "collection_none": "Not linked",
       "settings_empty": "No project settings"
+    },
+    "workspace_nav": {
+      "aria_label": "Project workspace navigation",
+      "overview": "Overview",
+      "chapters": "Volumes & chapters",
+      "knowledge": "Knowledge candidates"
     }
   }
 }

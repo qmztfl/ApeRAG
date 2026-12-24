@@ -47,7 +47,29 @@ vi.mock('next-intl', () => ({
   useFormatter: () => translations.format,
 }));
 
+import { NovelProjectProvider } from '@/components/providers/novel-project-provider';
 import { NovelProjectDetail } from '../novel-project-detail';
+
+// The project is loaded by the project layout in production, so every test
+// renders the page inside the provider (the single owner of project state).
+function renderDetail(projectId: string) {
+  return render(
+    <NovelProjectProvider projectId={projectId}>
+      <NovelProjectDetail />
+    </NovelProjectProvider>,
+  );
+}
+
+function rerenderDetail(
+  rerender: (ui: React.ReactElement) => void,
+  projectId: string,
+) {
+  rerender(
+    <NovelProjectProvider projectId={projectId}>
+      <NovelProjectDetail />
+    </NovelProjectProvider>,
+  );
+}
 
 const project: NovelProjectDetailData = {
   id: 'project-1',
@@ -100,7 +122,7 @@ describe('NovelProjectDetail', () => {
   it('shows a loading state before the project is fetched', () => {
     mocks.get.mockReturnValue(new Promise(() => {}));
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
 
     expect(screen.getByRole('status')).toHaveTextContent('detail.loading');
   });
@@ -108,7 +130,7 @@ describe('NovelProjectDetail', () => {
   it('loads the project from the URL project id and renders its fields', async () => {
     mocks.get.mockResolvedValue(project);
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
 
     expect(await screen.findByText('Alpha')).toBeInTheDocument();
     expect(mocks.get).toHaveBeenCalledWith(
@@ -142,10 +164,10 @@ describe('NovelProjectDetail', () => {
       }),
     );
 
-    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    const { rerender } = renderDetail('project-1');
     expect(await screen.findByText('Alpha')).toBeInTheDocument();
 
-    rerender(<NovelProjectDetail projectId="project-2" />);
+    rerenderDetail(rerender, 'project-2');
 
     expect(screen.queryByText('Alpha')).not.toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('detail.loading');
@@ -172,7 +194,7 @@ describe('NovelProjectDetail', () => {
   it('shows an explicit state when settings are empty', async () => {
     mocks.get.mockResolvedValue({ ...project, settings: {} });
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
 
     expect(
       await screen.findByText('detail.settings_empty'),
@@ -187,7 +209,7 @@ describe('NovelProjectDetail', () => {
       },
     });
 
-    render(<NovelProjectDetail projectId="missing" />);
+    renderDetail('missing');
 
     expect(
       await screen.findByText('detail.not_found.title'),
@@ -203,7 +225,7 @@ describe('NovelProjectDetail', () => {
       response: { status: 401, data: { detail: 'Unauthorized' } },
     });
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
 
     expect(
       await screen.findByText('detail.error.unauthorized'),
@@ -217,7 +239,7 @@ describe('NovelProjectDetail', () => {
       })
       .mockResolvedValue(project);
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
 
     expect(await screen.findByText('detail.error.title')).toBeInTheDocument();
     expect(screen.getByText('boom')).toBeInTheDocument();
@@ -231,10 +253,10 @@ describe('NovelProjectDetail', () => {
   it('refetches when the route project id changes', async () => {
     mocks.get.mockResolvedValue(project);
 
-    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    const { rerender } = renderDetail('project-1');
     await screen.findByText('Alpha');
 
-    rerender(<NovelProjectDetail projectId="project-2" />);
+    rerenderDetail(rerender, 'project-2');
 
     await waitFor(() =>
       expect(mocks.get).toHaveBeenLastCalledWith(
@@ -248,7 +270,7 @@ describe('NovelProjectDetail', () => {
     mocks.get.mockResolvedValue(project);
     mocks.update.mockResolvedValue({ ...project, title: 'Beta' });
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
     await screen.findByText('Alpha');
 
     fireEvent.click(screen.getByRole('button', { name: 'edit.button' }));
@@ -275,7 +297,7 @@ describe('NovelProjectDetail', () => {
     mocks.get.mockResolvedValue(project);
     mocks.remove.mockResolvedValue(undefined);
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
     await screen.findByText('Alpha');
 
     fireEvent.click(screen.getByRole('button', { name: 'delete.button' }));
@@ -295,7 +317,7 @@ describe('NovelProjectDetail', () => {
       response: { status: 500, data: { message: 'boom' } },
     });
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
     await screen.findByText('Alpha');
 
     fireEvent.click(screen.getByRole('button', { name: 'delete.button' }));
@@ -314,7 +336,7 @@ describe('NovelProjectDetail', () => {
       total: 1,
     });
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
 
     expect(await screen.findByText('Opening')).toBeInTheDocument();
     expect(screen.getByText('chapters.title')).toBeInTheDocument();
@@ -348,10 +370,10 @@ describe('NovelProjectDetail', () => {
       }),
     );
 
-    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    const { rerender } = renderDetail('project-1');
     expect(await screen.findByText('Alpha chapter')).toBeInTheDocument();
 
-    rerender(<NovelProjectDetail projectId="project-2" />);
+    rerenderDetail(rerender, 'project-2');
 
     expect(await screen.findByText('Beta chapter')).toBeInTheDocument();
     expect(screen.queryByText('Alpha chapter')).not.toBeInTheDocument();
@@ -366,7 +388,7 @@ describe('NovelProjectDetail', () => {
     mocks.get.mockResolvedValue(project);
     mocks.createChapter.mockResolvedValue(chapter);
 
-    render(<NovelProjectDetail projectId="project-1" />);
+    renderDetail('project-1');
     await screen.findByText('chapters.empty.title');
     expect(mocks.listChapters).toHaveBeenCalledTimes(1);
 
@@ -400,7 +422,7 @@ describe('NovelProjectDetail', () => {
       }),
     );
 
-    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    const { rerender } = renderDetail('project-1');
     await screen.findByText('chapters.empty.title');
 
     fireEvent.click(
@@ -408,7 +430,7 @@ describe('NovelProjectDetail', () => {
     );
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
-    rerender(<NovelProjectDetail projectId="project-2" />);
+    rerenderDetail(rerender, 'project-2');
     await screen.findByText('chapters.empty.title');
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();

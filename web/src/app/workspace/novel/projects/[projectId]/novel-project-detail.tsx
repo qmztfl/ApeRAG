@@ -1,13 +1,12 @@
 'use client';
 
 import { PageTitle } from '@/components/page-container';
+import { useNovelProject } from '@/components/providers/novel-project-provider';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { getNovelApiErrorInfo } from '@/lib/api/novel-knowledge';
 import type { NovelProjectDetail as NovelProjectDetailData } from '@/lib/api/novel-projects';
-import { getNovelProject } from '@/lib/api/novel-projects';
 import {
   ArrowLeft,
   CircleAlert,
@@ -25,8 +24,7 @@ import { NovelProjectDeleteDialog } from '../novel-project-delete-dialog';
 import { NovelChapterCreateDialog } from './novel-chapter-create-dialog';
 import { NovelChapterList } from './novel-chapter-list';
 import { NovelProjectEditDialog } from './novel-project-edit-dialog';
-
-type LoadStatus = 'loading' | 'success' | 'error' | 'not_found';
+import { CHAPTERS_SECTION_ID } from './novel-project-nav';
 
 function statusVariant(
   status: NovelProjectDetailData['status'],
@@ -41,15 +39,15 @@ function statusVariant(
   }
 }
 
-export function NovelProjectDetail({ projectId }: { projectId: string }) {
+export function NovelProjectDetail() {
   const t = useTranslations('page_novel_projects');
   const format = useFormatter();
   const router = useRouter();
+  // The project is loaded once by the project layout; this page never re-fetches
+  // it, so the workspace header and the page always show the same data.
+  const { projectId, project, status, errorMessage, refresh, applyProject } =
+    useNovelProject();
 
-  const [loadStatus, setLoadStatus] = useState<LoadStatus>('loading');
-  const [project, setProject] = useState<NovelProjectDetailData | null>(null);
-  const [errorMessage, setErrorMessage] = useState('');
-  const [reloadKey, setReloadKey] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [chapterCreateOpen, setChapterCreateOpen] = useState(false);
@@ -60,37 +58,15 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
     setChapterCreateOpen(false);
   }, [projectId]);
 
-  const errorFallback = t('detail.error.description');
-
+  // Deep link support: ".../projects/{id}#novel-chapters" can be resolved before
+  // the project (and therefore the chapter section) has been rendered.
   useEffect(() => {
-    const controller = new AbortController();
-    let active = true;
-
-    setLoadStatus('loading');
-    getNovelProject(projectId, controller.signal)
-      .then((data) => {
-        if (!active) return;
-        setProject(data);
-        setLoadStatus('success');
-      })
-      .catch((error) => {
-        if (!active || controller.signal.aborted) return;
-        const info = getNovelApiErrorInfo(error, errorFallback);
-        if (info.status === 404) {
-          setLoadStatus('not_found');
-          return;
-        }
-        setErrorMessage(
-          info.status === 401 ? t('detail.error.unauthorized') : info.message,
-        );
-        setLoadStatus('error');
-      });
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [projectId, reloadKey, errorFallback, t]);
+    if (status !== 'success') return;
+    if (window.location.hash !== `#${CHAPTERS_SECTION_ID}`) return;
+    document
+      .getElementById(CHAPTERS_SECTION_ID)
+      ?.scrollIntoView({ block: 'start' });
+  }, [status]);
 
   const backLink = (
     <Button asChild variant="ghost" size="sm" className="w-fit">
@@ -101,7 +77,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
     </Button>
   );
 
-  if (loadStatus === 'loading') {
+  if (status === 'loading') {
     return (
       <div className="flex flex-col gap-4">
         {backLink}
@@ -116,7 +92,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
     );
   }
 
-  if (loadStatus === 'not_found') {
+  if (status === 'not_found') {
     return (
       <div className="flex flex-col gap-4">
         {backLink}
@@ -132,7 +108,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
     );
   }
 
-  if (loadStatus === 'error') {
+  if (status === 'error') {
     return (
       <div className="flex flex-col gap-4">
         {backLink}
@@ -140,13 +116,10 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
           <CircleAlert />
           <AlertTitle>{t('detail.error.title')}</AlertTitle>
           <AlertDescription className="gap-2">
-            <p className="break-words">{errorMessage || errorFallback}</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setReloadKey((key) => key + 1)}
-            >
+            <p className="break-words">
+              {errorMessage || t('detail.error.description')}
+            </p>
+            <Button type="button" variant="outline" size="sm" onClick={refresh}>
               <RotateCw />
               {t('detail.error.retry')}
             </Button>
@@ -156,11 +129,24 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
     );
   }
 
-  // Render-time scope check: the effect runs after the first commit, so the
-  // stored project may still belong to the previous route for one frame.
+  // The provider already scopes the project to the route project id; this check
+  // keeps the page safe if the context is ever reused with another id.
   const activeProject = project && project.id === projectId ? project : null;
 
-  if (!activeProject) return null;
+  if (!activeProject) {
+    return (
+      <div className="flex flex-col gap-4">
+        {backLink}
+        <div
+          role="status"
+          className="text-muted-foreground flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed py-24"
+        >
+          <LoaderCircle className="size-6 animate-spin" />
+          <span>{t('detail.loading')}</span>
+        </div>
+      </div>
+    );
+  }
 
   const settingsEntries =
     activeProject.settings && Object.keys(activeProject.settings).length > 0
@@ -257,12 +243,14 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
         </CardContent>
       </Card>
 
-      <NovelChapterList
-        key={projectId}
-        projectId={projectId}
-        refreshToken={chapterRefreshToken}
-        onCreate={() => setChapterCreateOpen(true)}
-      />
+      <div id={CHAPTERS_SECTION_ID}>
+        <NovelChapterList
+          key={projectId}
+          projectId={projectId}
+          refreshToken={chapterRefreshToken}
+          onCreate={() => setChapterCreateOpen(true)}
+        />
+      </div>
 
       <Card className="gap-3 rounded-md">
         <CardHeader className="px-4">
@@ -292,7 +280,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
         open={editOpen}
         onOpenChange={setEditOpen}
         project={activeProject}
-        onUpdated={(updated) => setProject(updated)}
+        onUpdated={(updated) => applyProject(updated)}
       />
 
       <NovelProjectDeleteDialog

@@ -1,8 +1,4 @@
-import {
-  PageContainer,
-  PageContent,
-  PageHeader,
-} from '@/components/page-container';
+import { PageContent } from '@/components/page-container';
 import { getTranslations } from 'next-intl/server';
 import { NovelChapterDetail } from './novel-chapter-detail';
 
@@ -16,29 +12,21 @@ export async function generateMetadata() {
   };
 }
 
+/**
+ * The project header and project navigation come from the project layout, so
+ * the chapter editor keeps the workspace chrome (and the way back to the
+ * project) without rendering it again.
+ */
 export default async function NovelChapterDetailPage({
   params,
 }: {
   params: Promise<{ projectId: string; chapterId: string }>;
 }) {
   const { projectId, chapterId } = await params;
-  const t = await getTranslations('page_novel_projects');
 
   return (
-    <PageContainer>
-      <PageHeader
-        breadcrumbs={[
-          { title: t('metadata.title'), href: '/workspace/novel/projects' },
-          {
-            title: t('detail.title'),
-            href: `/workspace/novel/projects/${projectId}`,
-          },
-          { title: t('chapter_detail.title') },
-        ]}
-      />
-      <PageContent>
-        <NovelChapterDetail projectId={projectId} chapterId={chapterId} />
-      </PageContent>
-    </PageContainer>
+    <PageContent>
+      <NovelChapterDetail projectId={projectId} chapterId={chapterId} />
+    </PageContent>
   );
 }

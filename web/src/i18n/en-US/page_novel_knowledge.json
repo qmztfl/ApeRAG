@@ -3,6 +3,7 @@
     "title": "Novel Knowledge Candidates",
     "description": "Browse and filter the entities, aliases and relationships extracted from this novel project, then review the AI-generated knowledge candidates."
   },
+  "back": "Back to project",
   "tabs": {
     "entity": "Entities",
     "alias": "Aliases",

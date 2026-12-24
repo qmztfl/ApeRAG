@@ -1,8 +1,4 @@
-import {
-  PageContainer,
-  PageContent,
-  PageHeader,
-} from '@/components/page-container';
+import { PageContent } from '@/components/page-container';
 import { getTranslations } from 'next-intl/server';
 import { NovelProjectDetail } from './novel-project-detail';
 
@@ -16,25 +12,15 @@ export async function generateMetadata() {
   };
 }
 
-export default async function NovelProjectDetailPage({
-  params,
-}: {
-  params: Promise<{ projectId: string }>;
-}) {
-  const { projectId } = await params;
-  const t = await getTranslations('page_novel_projects');
-
+/**
+ * The page header (breadcrumbs / project nav) is rendered by the project
+ * layout, and the project id is read from the project context, so this page only
+ * renders its own content.
+ */
+export default function NovelProjectDetailPage() {
   return (
-    <PageContainer>
-      <PageHeader
-        breadcrumbs={[
-          { title: t('metadata.title'), href: '/workspace/novel/projects' },
-          { title: t('detail.title') },
-        ]}
-      />
-      <PageContent>
-        <NovelProjectDetail projectId={projectId} />
-      </PageContent>
-    </PageContainer>
+    <PageContent>
+      <NovelProjectDetail />
+    </PageContent>
   );
 }

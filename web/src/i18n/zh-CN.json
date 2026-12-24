@@ -1104,6 +1104,12 @@
       },
       "collection_none": "未关联",
       "settings_empty": "暂无项目设置"
+    },
+    "workspace_nav": {
+      "aria_label": "项目工作区导航",
+      "overview": "项目概览",
+      "chapters": "卷与章节",
+      "knowledge": "知识候选"
     }
   }
 }

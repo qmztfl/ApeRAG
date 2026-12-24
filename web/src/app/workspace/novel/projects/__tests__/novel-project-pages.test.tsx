@@ -59,6 +59,7 @@ vi.mock('@/components/page-container', () => ({
   ),
 }));
 
+import { NovelProjectProvider } from '@/components/providers/novel-project-provider';
 import NovelChapterDetailPage, {
   generateMetadata as generateChapterMetadata,
 } from '../[projectId]/chapters/[chapterId]/page';
@@ -155,10 +156,11 @@ describe('novel project pages', () => {
   it('loads the detail page from the route project id', async () => {
     mocks.get.mockResolvedValue(project);
 
+    const content = await NovelProjectDetailPage();
     render(
-      await NovelProjectDetailPage({
-        params: Promise.resolve({ projectId: 'np-route' }),
-      }),
+      <NovelProjectProvider projectId="np-route">
+        {content}
+      </NovelProjectProvider>,
     );
 
     await waitFor(() =>
