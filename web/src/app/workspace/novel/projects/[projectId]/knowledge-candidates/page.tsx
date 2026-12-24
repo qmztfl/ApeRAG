@@ -5,8 +5,11 @@ import {
   PageHeader,
   PageTitle,
 } from '@/components/page-container';
+import { Button } from '@/components/ui/button';
+import { ArrowLeft } from 'lucide-react';
 import { Metadata } from 'next';
 import { getTranslations } from 'next-intl/server';
+import Link from 'next/link';
 import { KnowledgeCandidateReview } from './knowledge-candidate-review';
 
 export const dynamic = 'force-dynamic';
@@ -35,6 +38,12 @@ export default async function Page({
         breadcrumbs={[{ title: page_novel_knowledge('metadata.title') }]}
       />
       <PageContent>
+        <Button asChild variant="ghost" size="sm" className="w-fit">
+          <Link href={`/workspace/novel/projects/${projectId}`}>
+            <ArrowLeft />
+            {page_novel_knowledge('back')}
+          </Link>
+        </Button>
         <PageTitle>{page_novel_knowledge('metadata.title')}</PageTitle>
         <PageDescription>
           {page_novel_knowledge('metadata.description')}

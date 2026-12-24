@@ -477,6 +477,7 @@
       "title": "Novel Knowledge Candidates",
       "description": "Browse and filter the entities, aliases and relationships extracted from this novel project, then review the AI-generated knowledge candidates."
     },
+    "back": "Back to project",
     "tabs": {
       "entity": "Entities",
       "alias": "Aliases",
@@ -733,6 +734,7 @@
     "repositories": "Repositories",
     "marketplace": "Marketplace",
     "collections": "Collections",
+    "novel": "Novels",
     "bots": "Bots",
     "chats": "Chats",
     "chats_new": "Create chat",
@@ -1092,6 +1094,7 @@
         "unauthorized": "Your session has expired. Please sign in again."
       },
       "no_description": "No description",
+      "knowledge_candidates": "Knowledge candidates",
       "fields": {
         "title": "Project information"
       },

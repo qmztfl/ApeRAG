@@ -11,6 +11,7 @@ import { getNovelProject } from '@/lib/api/novel-projects';
 import {
   ArrowLeft,
   CircleAlert,
+  ListChecks,
   LoaderCircle,
   Pencil,
   RotateCw,
@@ -155,11 +156,15 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
     );
   }
 
-  if (!project) return null;
+  // Render-time scope check: the effect runs after the first commit, so the
+  // stored project may still belong to the previous route for one frame.
+  const activeProject = project && project.id === projectId ? project : null;
+
+  if (!activeProject) return null;
 
   const settingsEntries =
-    project.settings && Object.keys(project.settings).length > 0
-      ? JSON.stringify(project.settings, null, 2)
+    activeProject.settings && Object.keys(activeProject.settings).length > 0
+      ? JSON.stringify(activeProject.settings, null, 2)
       : null;
 
   return (
@@ -168,15 +173,25 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
 
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <PageTitle className="mb-1 break-words">{project.title}</PageTitle>
+          <PageTitle className="mb-1 break-words">
+            {activeProject.title}
+          </PageTitle>
           <p className="text-muted-foreground text-sm break-words">
-            {project.description || t('detail.no_description')}
+            {activeProject.description || t('detail.no_description')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant={statusVariant(project.status)}>
-            {t(`status.${project.status}`)}
+          <Badge variant={statusVariant(activeProject.status)}>
+            {t(`status.${activeProject.status}`)}
           </Badge>
+          <Button variant="outline" size="sm" asChild>
+            <Link
+              href={`/workspace/novel/projects/${projectId}/knowledge-candidates`}
+            >
+              <ListChecks />
+              {t('detail.knowledge_candidates')}
+            </Link>
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -207,19 +222,19 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">{t('fields.genre')}</dt>
               <dd className="break-words">
-                {project.genre || t('genre_empty')}
+                {activeProject.genre || t('genre_empty')}
               </dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">{t('fields.status')}</dt>
-              <dd>{t(`status.${project.status}`)}</dd>
+              <dd>{t(`status.${activeProject.status}`)}</dd>
             </div>
             <div className="flex flex-col gap-1">
               <dt className="text-muted-foreground">
                 {t('fields.collection_id')}
               </dt>
               <dd className="break-all">
-                {project.collection_id || t('detail.collection_none')}
+                {activeProject.collection_id || t('detail.collection_none')}
               </dd>
             </div>
             <div className="flex flex-col gap-1">
@@ -227,7 +242,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
                 {t('fields.created_at')}
               </dt>
               <dd>
-                {format.dateTime(new Date(project.gmt_created), 'medium')}
+                {format.dateTime(new Date(activeProject.gmt_created), 'medium')}
               </dd>
             </div>
             <div className="flex flex-col gap-1">
@@ -235,7 +250,7 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
                 {t('fields.updated_at')}
               </dt>
               <dd>
-                {format.dateTime(new Date(project.gmt_updated), 'medium')}
+                {format.dateTime(new Date(activeProject.gmt_updated), 'medium')}
               </dd>
             </div>
           </dl>
@@ -276,14 +291,14 @@ export function NovelProjectDetail({ projectId }: { projectId: string }) {
       <NovelProjectEditDialog
         open={editOpen}
         onOpenChange={setEditOpen}
-        project={project}
+        project={activeProject}
         onUpdated={(updated) => setProject(updated)}
       />
 
       <NovelProjectDeleteDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
-        project={project}
+        project={activeProject}
         onDeleted={() => router.push('/workspace/novel/projects')}
       />
     </div>

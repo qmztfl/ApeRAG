@@ -480,6 +480,7 @@
       "title": "小说知识候选",
       "description": "浏览并筛选从当前小说项目提取的实体、别名与关系，审核 AI 分析产生的知识候选。"
     },
+    "back": "返回项目详情",
     "tabs": {
       "entity": "实体",
       "alias": "别名",
@@ -737,6 +738,7 @@
     "repositories": "知识库",
     "marketplace": "市场",
     "collections": "我的知识库",
+    "novel": "小说",
     "bots": "机器人",
     "chats": "会话",
     "chats_new": "新建会话",
@@ -1096,6 +1098,7 @@
         "unauthorized": "登录状态已失效，请重新登录。"
       },
       "no_description": "暂无简介",
+      "knowledge_candidates": "知识候选审核",
       "fields": {
         "title": "项目信息"
       },

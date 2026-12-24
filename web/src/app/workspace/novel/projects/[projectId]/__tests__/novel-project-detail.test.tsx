@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { NovelProjectDetail as NovelProjectDetailData } from '@/lib/api/novel-projects';
@@ -119,6 +125,47 @@ describe('NovelProjectDetail', () => {
     expect(screen.getByRole('link', { name: 'detail.back' })).toHaveAttribute(
       'href',
       '/workspace/novel/projects',
+    );
+    expect(
+      screen.getByRole('link', { name: 'detail.knowledge_candidates' }),
+    ).toHaveAttribute(
+      'href',
+      '/workspace/novel/projects/project-1/knowledge-candidates',
+    );
+  });
+
+  it('does not render the previous project while the next one is pending', async () => {
+    let resolveNext: (value: NovelProjectDetailData) => void = () => {};
+    mocks.get.mockResolvedValueOnce(project).mockReturnValueOnce(
+      new Promise<NovelProjectDetailData>((resolve) => {
+        resolveNext = resolve;
+      }),
+    );
+
+    const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
+    expect(await screen.findByText('Alpha')).toBeInTheDocument();
+
+    rerender(<NovelProjectDetail projectId="project-2" />);
+
+    expect(screen.queryByText('Alpha')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('detail.loading');
+
+    await act(async () => {
+      resolveNext({
+        ...project,
+        id: 'project-2',
+        title: 'Beta',
+        description: 'A story about beta.',
+      });
+    });
+
+    expect(await screen.findByText('Beta')).toBeInTheDocument();
+    expect(screen.queryByText('Alpha')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: 'detail.knowledge_candidates' }),
+    ).toHaveAttribute(
+      'href',
+      '/workspace/novel/projects/project-2/knowledge-candidates',
     );
   });
 
@@ -279,7 +326,13 @@ describe('NovelProjectDetail', () => {
   });
 
   it('does not reuse chapter data when the route project id changes', async () => {
-    mocks.get.mockResolvedValue(project);
+    mocks.get.mockImplementation((projectId: string) =>
+      Promise.resolve({
+        ...project,
+        id: projectId,
+        title: projectId === 'project-1' ? 'Alpha' : 'Beta',
+      }),
+    );
     mocks.listChapters.mockImplementation((projectId: string) =>
       Promise.resolve({
         ...emptyChapters,
@@ -339,7 +392,13 @@ describe('NovelProjectDetail', () => {
   });
 
   it('closes the create chapter dialog when the route project changes', async () => {
-    mocks.get.mockResolvedValue(project);
+    mocks.get.mockImplementation((projectId: string) =>
+      Promise.resolve({
+        ...project,
+        id: projectId,
+        title: projectId === 'project-1' ? 'Alpha' : 'Beta',
+      }),
+    );
 
     const { rerender } = render(<NovelProjectDetail projectId="project-1" />);
     await screen.findByText('chapters.empty.title');
